@@ -9,13 +9,14 @@ from pathlib import Path
 import re
 import runpy
 from struct import Struct
-from tempfile import NamedTemporaryFile, TemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory, TemporaryFile
 
 import unreal
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK = runpy.run_path(str(Path(__file__).with_name("export-sdk.py")))
+PAINT = runpy.run_path(str(Path(__file__).with_name("landscape-materials.py")))
 CELL = Struct("<hiiH")
 MISSING_GRADE = -2147483648
 EMPTY_CELL = (-32768, MISSING_GRADE, MISSING_GRADE, 0)
@@ -53,7 +54,7 @@ def load_map(path, collision_bounds=None):
     return world
 
 
-def surface_id(component, material, face_index, names, surfaces, indices, material_cache):
+def surface_id(component, material, face_index, names, surfaces, indices, material_cache, painted_material=None):
     kind = component.get_class().get_name() if component else "Unknown"
     source = "landscape" if kind.startswith("Landscape") else "geometry"
     material_source = "trace"
@@ -71,8 +72,11 @@ def surface_id(component, material, face_index, names, surfaces, indices, materi
                 material = render_material.get_physical_material()
                 material_source = "mesh-material"
         elif material is None and source == "landscape":
-            material = SDK["property_value"](component.get_owner(), "default_phys_material")
-            material_source = "landscape-default"
+            material = painted_material
+            material_source = "landscape-layer"
+            if material is None:
+                material = SDK["property_value"](component.get_owner(), "default_phys_material")
+                material_source = "landscape-default"
     if material is None:
         material_source = "unknown"
     cache_key = material
@@ -137,21 +141,55 @@ def write_grid(path, metadata, cells):
         temporary.unlink(missing_ok=True)
 
 
-def load_landscape_fallback(path, metadata):
-    if not path.is_file():
-        return None
-    fallback = json.loads(path.read_text(encoding="utf-8"))
-    if any(fallback[key] != metadata[key] for key in ("sdkVersion", "sourceWorld")):
-        return None
-    grid = metadata["grid"]
-    source_grid = fallback["grid"]
-    for key in ("topLeftWorldCm", "rightWorldDirection", "downWorldDirection"):
-        if source_grid[key] != grid[key]:
+def export_asset(asset, exporter, filename):
+    task = unreal.AssetExportTask()
+    task.object = asset
+    task.exporter = exporter
+    task.filename = str(filename)
+    task.automated = True
+    task.prompt = False
+    task.replace_identical = True
+    if not unreal.Exporter.run_asset_export_task(task):
+        raise RuntimeError(f"Could not export {asset.get_path_name()}: {list(task.errors)}.")
+
+
+def read_landscape_materials(path, grid):
+    materials = [None]
+    indices = {}
+
+    def resolve_layer(asset_path):
+        layer = unreal.load_asset(asset_path)
+        material = SDK["property_value"](layer, "phys_material")
+        if material is None:
             return None
-    for count, spacing in (("columns", "columnSpacingMeters"), ("rows", "rowSpacingMeters")):
-        if not math.isclose(source_grid[count] * source_grid[spacing], grid[count] * grid[spacing]):
-            return None
-    return fallback
+        if material not in indices:
+            indices[material] = len(materials)
+            materials.append(material)
+        minimum = SDK["property_value"](layer, "minimum_collision_relevance_weight") or 0
+        return indices[material], minimum * 255
+
+    def read_texture(asset_path, size):
+        texture = unreal.load_object(None, asset_path)
+        if texture is None:
+            raise RuntimeError(f"Could not load landscape weightmap {asset_path}.")
+        filename = directory / "paint.dds"
+        export_asset(texture, unreal.TextureExporterDDS(), filename)
+        data = PAINT["read_dds"](filename, size)
+        filename.unlink()
+        return data
+
+    with TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        return materials, PAINT["sample_materials"](path, grid, resolve_layer, read_texture)
+
+
+def sample_landscape_materials(landscape, grid):
+    with TemporaryDirectory() as temporary:
+        path = Path(temporary) / "landscape.t3d"
+        export_asset(landscape, unreal.ActorExporterT3D(), path)
+        result = read_landscape_materials(path, grid)
+    unreal.log(f"Squad terrain: sampled {grid['columns']}x{grid['rows']} painted material cells.")
+    return result
 
 
 def export_map(entry, spacing_m, names, version):
@@ -201,21 +239,13 @@ def export_map(entry, spacing_m, names, version):
         "surfaces": surfaces,
     }
     output = ROOT / "maps" / name / "terrain.js"
-    fallback = load_landscape_fallback(output.with_name("terrain-surface-fallback.json"), metadata)
-    recovered_surface_indices = {}
-    if fallback:
-        fallback_grid = fallback["grid"]
-        # Map sample centers to the corresponding cells in the reference grid.
-        fallback_columns = [(2 * col + 1) * fallback_grid["columns"] // (2 * cols_count)
-                            for col in range(cols_count)]
+    paint_grids = {}
+    component_grids = {}
     with TemporaryFile(dir=output.parent) as packed:
         with gzip.GzipFile(filename="", fileobj=packed, mode="wb", compresslevel=3, mtime=0) as encoded:
             cells = bytearray(cols_count * CELL.size)
             for row in range(rows_count):
                 y = y_min + (row + 0.5) * dy * 100
-                fallback_row = None
-                if fallback:
-                    fallback_row = fallback["rows"][(2 * row + 1) * fallback_grid["rows"] // (2 * rows_count)]
                 for col in range(cols_count):
                     x = x_min + (col + 0.5) * dx * 100
                     hit = trace_surface(world, x, y)
@@ -225,15 +255,18 @@ def export_map(entry, spacing_m, names, version):
                         elevation_dm = round(impact.z / 10)
                         grade_right = round(-1000 * normal.x / normal.z) if normal.z > 0.01 else MISSING_GRADE
                         grade_down = round(-1000 * normal.y / normal.z) if normal.z > 0.01 else MISSING_GRADE
-                        surface = surface_id(component, material, face_index, names, surfaces, indices, material_cache)
-                        if (fallback_row and surfaces[surface]["source"] == "landscape"
-                                and surfaces[surface]["type"] == "Unknown"):
-                            recovered = int(fallback_row[fallback_columns[col]])
-                            if recovered:
-                                if recovered not in recovered_surface_indices:
-                                    recovered_surface_indices[recovered] = len(surfaces)
-                                    surfaces.append(fallback["surfaces"][recovered - 1])
-                                surface = recovered_surface_indices[recovered]
+                        painted = None
+                        if (name == "Al Basrah" and material is None
+                                and isinstance(component, unreal.LandscapeHeightfieldCollisionComponent)):
+                            if component not in component_grids:
+                                landscape = component.get_owner().get_landscape_actor()
+                                if landscape not in paint_grids:
+                                    paint_grids[landscape] = sample_landscape_materials(landscape, metadata["grid"])
+                                component_grids[component] = paint_grids[landscape]
+                            materials, samples = component_grids[component]
+                            painted = materials[samples[row * cols_count + col]]
+                        surface = surface_id(component, material, face_index, names, surfaces, indices, material_cache,
+                                             painted)
                         values = (elevation_dm, grade_right, grade_down, surface)
                         sampled += 1
                     CELL.pack_into(cells, col * CELL.size, *values)
@@ -241,8 +274,6 @@ def export_map(entry, spacing_m, names, version):
         if not sampled:
             raise RuntimeError(f"{world_path} returned no blocking terrain samples.")
         metadata["sampleCount"] = sampled
-        if recovered_surface_indices:
-            metadata["surfaceRecovery"] = fallback["surfaceRecovery"]
         write_grid(output, metadata, packed)
     unreal.log(f"Squad terrain: wrote {output}: {sampled}/{rows_count * cols_count} samples, {len(surfaces)} surfaces.")
 
