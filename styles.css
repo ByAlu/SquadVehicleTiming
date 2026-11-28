@@ -97,6 +97,7 @@ select {
 .node-time-toggle { display: flex; align-items: center; gap: .4rem; margin: .5rem 0; color: var(--muted); font-size: .83rem; }
 .node-time-toggle input { width: auto; margin: 0; accent-color: var(--accent); }
 .tools { display: flex; flex-wrap: wrap; gap: .35rem; }
+.tools label:not([hidden]) { display: inline-flex; align-items: center; gap: .35rem; font-size: .86rem; }
 .tools button, .vehicle-action {
   padding: .42rem .65rem;
   border: 1px solid var(--border);

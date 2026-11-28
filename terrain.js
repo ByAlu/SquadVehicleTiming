@@ -79,10 +79,10 @@ const Terrain = (() => {
     return data;
   }
 
-  function drawSurfaceOverlay(canvas, terrain, water = null) {
+  function drawSurfaceOverlay(canvas, terrain, water = null, layers = null) {
     const context = canvas.getContext("2d");
     if (!context) return null;
-    const { columns, rows } = water?.grid ?? terrain.grid;
+    const { columns, rows } = layers?.grid ?? water?.grid ?? terrain.grid;
     canvas.width = columns;
     canvas.height = rows;
     const image = context.createImageData(columns, rows);
@@ -93,7 +93,9 @@ const Terrain = (() => {
     const legend = new Map();
     for (let y = 0; y < rows; y++) {
       for (let x = 0; x < columns; x++) {
-        const surface = surfaceAt((x + 0.5) / columns, (y + 0.5) / rows, terrain, water);
+        const floor = layers?.at(x, y);
+        const surface = floor ? floor[5] >= 150 ? waterSurface : layers.surfaces[floor[3]] :
+          surfaceAt((x + 0.5) / columns, (y + 0.5) / rows, terrain, water);
         if (!surface) continue;
         const { color, red, green, blue } = colors.get(surface.type) ?? colors.get("Unknown");
         const offset = (y * columns + x) * 4;
@@ -142,16 +144,18 @@ const Terrain = (() => {
     return height === missingElevation ? null : height / 10;
   }
 
-  function drawHeightOverlay(canvas, terrain) {
+  function drawHeightOverlay(canvas, terrain, layers = null) {
     const context = canvas.getContext("2d");
     if (!context) return null;
     const { columns, rows } = terrain.grid;
     const cells = cellsFor(terrain);
+    const sample = (column, row) => layers?.at(Math.floor((column + 0.5) * layers.grid.columns / columns),
+      Math.floor((row + 0.5) * layers.grid.rows / rows))?.[0] ?? elevationDm(terrain, cells, column, row);
     let low = Infinity;
     let high = -Infinity;
     for (let row = 0; row < rows; row++) {
       for (let column = 0; column < columns; column++) {
-        const height = elevationDm(terrain, cells, column, row);
+        const height = sample(column, row);
         if (height === missingElevation) continue;
         if (height < low) low = height;
         if (height > high) high = height;
@@ -179,7 +183,7 @@ const Terrain = (() => {
     for (let y = 0; y < height; y++) {
       const row = Math.floor((y + 0.5) * rows / height);
       for (let x = 0; x < width; x++) {
-        const value = elevationDm(terrain, cells, columnAt[x], row);
+        const value = sample(columnAt[x], row);
         if (value === missingElevation) continue;
         const [red, green, blue] = ramp[high === low ? 128 : Math.round(255 * (value - low) / (high - low))];
         const offset = (y * width + x) * 4;

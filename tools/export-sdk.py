@@ -206,10 +206,10 @@ def water_model(variant):
     return None
 
 
-def vehicle_width(variant):
-    width = variant.get("body", {}).get("width")
-    if type(width) in (int, float) and math.isfinite(width) and width > 0:
-        return width / 100
+def vehicle_dimension(variant, axis):
+    value = variant.get("body", {}).get(axis)
+    if type(value) in (int, float) and math.isfinite(value) and value > 0:
+        return value / 100
     return None
 
 
@@ -291,8 +291,9 @@ def driving_profile(variant):
         "gears": gears,
         "torque": torque,
     }
-    if width := vehicle_width(variant):
-        profile["widthMeters"] = width
+    for axis in ("width", "height"):
+        if dimension := vehicle_dimension(variant, axis):
+            profile[axis + "Meters"] = dimension
     if all(type(value) in (int, float) and math.isfinite(value) and value > 0 for value in friction_values):
         profile["frictionMultiplier"] = round(sum(friction_values) / len(friction_values), 6)
     slope = {
@@ -352,9 +353,11 @@ def build_vehicle_catalog():
         variants = variants_by_row[row]
         chassis_variants = variants or variants_by_row.get(CHASSIS_FALLBACKS.get(row), [])
         if vehicle["type"] not in ("Boat", "Helicopter"):
-            width = max((value for variant in chassis_variants if (value := vehicle_width(variant))), default=0)
-            if width:
-                vehicle["widthMeters"] = width
+            for axis in ("width", "height"):
+                dimension = max((value for variant in chassis_variants
+                                 if (value := vehicle_dimension(variant, axis))), default=0)
+                if dimension:
+                    vehicle[axis + "Meters"] = dimension
         profiles = [profile for variant in variants if (profile := driving_profile(variant))]
         if profiles:
             vehicle["drivingProfiles"] = profiles

@@ -22,6 +22,7 @@ PROFILE = "Vehicle"
 TRACE = unreal.SystemLibrary
 DEBUG = unreal.DrawDebugTrace.NONE
 SURFACE_NAMES = re.compile(r"(?:^|[^a-z])(road|bridge|asphalt|street)\d*(?:[^a-z]|$)", re.I)
+TUNNEL_FLOOR_NAMES = re.compile(r"tunnel.*(?:floor|ground)|(?:floor|ground).*tunnel", re.I)
 DEEP_WATER_CM = 150
 WADING_WATER_CM = 10
 # Tallil's water crossings are shallow enough for ground vehicles.
@@ -32,6 +33,7 @@ WADING_OUTPUT = ROOT / "wading-water-data.js"
 WADING_ASSIGNMENT = "window.squadWadingWaterData = "
 # Harju's bridge and both approaches, in meters from the minimap's upper left.
 DETAIL_BOUNDS_METERS = {"Harju": (2392, 1528, 2540, 1652)}
+LAYER_BOUNDS_METERS = {"Harju": DETAIL_BOUNDS_METERS["Harju"], "Al Basrah": (2308, 945, 2470, 1983)}
 
 
 def is_support(component, actor, cache):
@@ -227,7 +229,128 @@ def export_detail(world, metadata, x_min, y_min, dx, dy, cache, ignored_actors):
     return detail
 
 
-def export_map(entry, spacing, collider_objects=False, water=False):
+def stacked_supports(world, x, y, cache, ignored):
+    start = unreal.Vector(x, y, 250000)
+    end = unreal.Vector(x, y, -250000)
+    supports = []
+    # Continue below every hit so a bridge, tunnel shell, or spline cannot hide another floor.
+    for _ in range(32):
+        hit = TRACE.line_trace_single_by_profile(world, start, end, PROFILE, True, ignored, DEBUG, False)
+        if hit is None:
+            break
+        blocking, _, _, _, _, impact, _, normal, material, actor, component, _, _, _, _, face, *_ = hit.to_tuple()
+        if not blocking or actor is None or component is None:
+            break
+        if component not in cache:
+            landscape, roadway = is_support(component, actor, cache)
+            mesh = TERRAIN["SDK"]["property_value"](component, "static_mesh")
+            cache[component] = (landscape, roadway or bool(TUNNEL_FLOOR_NAMES.search(
+                f"{actor.get_actor_label()} {mesh.get_name() if mesh else ''}")))
+        landscape, roadway = cache[component]
+        if (landscape or roadway) and normal.z >= 0.7:
+            # Adjacent triangles and overlapping road meshes can describe the same floor.
+            if not supports or supports[-1][0].z - impact.z >= 110:
+                supports.append((impact, normal, component, material, face))
+        step = 25 if impact.z >= start.z - 1 else 1
+        start = unreal.Vector(x, y, min(start.z, impact.z) - step)
+    return supports
+
+
+def overhead_clearance(world, x, y, z, normal, dx, dy, ignored):
+    rise = (abs(normal.x) * dx + abs(normal.y) * dy) / (2 * normal.z)
+    bottom = z + 45 + rise
+    start = unreal.Vector(x, y, bottom + 1)
+    end = unreal.Vector(x, y, max(bottom + 1, z + 1201))
+    extent = unreal.Vector(dx / 2, dy / 2, 1)
+    hit = TRACE.box_trace_single_by_profile(world, start, end, extent, unreal.Rotator(), PROFILE,
+                                           False, ignored, DEBUG, False)
+    if hit is None or not (result := hit.to_tuple())[0]:
+        return None
+    # An overlap at the foot of the probe is an obstacle, not usable headroom.
+    return max(0, math.floor(result[4].z - 1 - z)) if not result[1] else 0
+
+
+def export_layers(world, metadata, bounds, region, names):
+    grid = metadata["grid"]
+    dx, dy = grid["columnSpacingMeters"] * 100, grid["rowSpacingMeters"] * 100
+    x_min, y_min = min(bounds.min.x, bounds.max.x), min(bounds.min.y, bounds.max.y)
+    x0, y0, x1, y1 = region
+    left, right = max(0, math.floor(x0 * 100 / dx)), min(grid["columns"], math.ceil(x1 * 100 / dx))
+    top, bottom = max(0, math.floor(y0 * 100 / dy)), min(grid["rows"], math.ceil(y1 * 100 / dy))
+    if left >= right or top >= bottom:
+        raise ValueError("Layer bounds do not overlap the collision grid.")
+    ignored = layer_zone_actors()
+    support_cache, indices, material_cache = {}, {}, {}
+    paint_grids = {}
+    paint_grid = {"columns": right - left, "rows": bottom - top,
+                  "columnSpacingMeters": dx / 100, "rowSpacingMeters": dy / 100,
+                  "topLeftWorldCm": [x_min + left * dx, y_min + top * dy]}
+    surfaces = []
+    cells = {}
+    water = []
+    for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
+        for component in actor.get_components_by_class(unreal.PrimitiveComponent):
+            if (component.get_collision_object_type() == unreal.CollisionChannel.ECC_WATER
+                    and component.is_collision_enabled()):
+                center, extent, _ = TRACE.get_component_bounds(component)
+                water.append((component, center, extent))
+    for row in range(top, bottom):
+        y = y_min + (row + 0.5) * dy
+        for column in range(left, right):
+            x = x_min + (column + 0.5) * dx
+            floors = stacked_supports(world, x, y, support_cache, ignored)
+            if not floors:
+                continue
+            clearances = [overhead_clearance(world, x, y, floor[0].z, floor[1], dx, dy, ignored) for floor in floors]
+            if len(floors) == 1 and clearances[0] is None:
+                continue
+            water_height = -math.inf
+            for component, center, extent in water:
+                if abs(x - center.x) <= extent.x and abs(y - center.y) <= extent.y:
+                    start = unreal.Vector(x, y, center.z + extent.z + 10)
+                    end = unreal.Vector(x, y, center.z - extent.z - 10)
+                    trace = component.line_trace_component
+                    hit = trace(start, end, False, False, False) or trace(start, end, True, False, False)
+                    if hit is not None:
+                        water_height = max(water_height, hit[0].z)
+            levels = []
+            for (impact, normal, component, material, face), clearance in zip(floors, clearances):
+                painted = None
+                if (metadata["map"] == "Al Basrah" and material is None
+                        and isinstance(component, unreal.LandscapeHeightfieldCollisionComponent)):
+                    landscape = component.get_owner().get_landscape_actor()
+                    if landscape not in paint_grids:
+                        paint_grids[landscape] = TERRAIN["sample_landscape_materials"](landscape, paint_grid)
+                    materials, samples = paint_grids[landscape]
+                    painted = materials[samples[(row - top) * (right - left) + column - left]]
+                surface = TERRAIN["surface_id"](component, material, face, names, surfaces, indices, material_cache,
+                                                painted)
+                depth = round(water_height - impact.z) if water_height - impact.z >= WADING_WATER_CM else 0
+                levels.append([round(impact.z / 10), round(-1000 * normal.x / normal.z),
+                               round(-1000 * normal.y / normal.z), surface, clearance, depth])
+            cells[row * grid["columns"] + column] = levels[::-1]
+    unreal.log(f"Squad collision: sampled {len(cells)} layered cells in {metadata['map']}, "
+               f"{sum(len(levels) > 1 for levels in cells.values())} with separate floors.")
+    return {"surfaces": surfaces, "cells": cells}
+
+
+def write_collision(output, metadata):
+    layers = metadata.get("surfaceLayers")
+    header = json.dumps({key: value for key, value in metadata.items() if key != "surfaceLayers"},
+                        indent=2, allow_nan=False)
+    if layers:
+        header = header[:-2] + ',\n  "surfaceLayers": ' + json.dumps(layers, separators=(",", ":"), allow_nan=False) + "\n}"
+    with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=output.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write("// Generated by tools/export-collision.py.\n")
+        stream.write(f"document.currentScript.collisionData = {header};\n")
+    try:
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def export_map(entry, spacing, collider_objects=False, water=False, layers=False, layer_bounds=None):
     layer_path = entry.get("sourceLayer")
     if not layer_path:
         raise ValueError(f"{entry['name']} has no calibrated SDK layer.")
@@ -252,6 +375,27 @@ def export_map(entry, spacing, collider_objects=False, water=False):
         COLLIDERS["export_colliders"](world_path, entry["name"], (x_min, y_min, x_max, y_max),
                                       ROOT / "maps" / entry["name"] / "colliders.ndjson.gz")
         return
+    output = ROOT / "maps" / entry["name"] / "collision.js"
+    region = layer_bounds or LAYER_BOUNDS_METERS.get(entry["name"])
+    if layers:
+        source = output.read_text(encoding="utf-8")
+        metadata = json.loads(source.split("document.currentScript.collisionData = ", 1)[1].strip().removesuffix(";"))
+        grid = metadata["grid"]
+        if not region or max(grid["columnSpacingMeters"], grid["rowSpacingMeters"]) > 1:
+            raise ValueError("Layer export needs bounds and an existing 1 m collision grid.")
+    else:
+        metadata = None
+    if region and (layers or max(dx, dy) <= 100):
+        project = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir()))
+        layer_data = export_layers(world, metadata or {"map": entry["name"], "grid": {
+            "columns": columns, "rows": row_count, "columnSpacingMeters": dx / 100, "rowSpacingMeters": dy / 100}},
+            bounds, region, TERRAIN["surface_names"](project))
+        if layers:
+            metadata["surfaceLayers"] = layer_data
+            write_collision(output, metadata)
+            return
+    else:
+        layer_data = None
     cache = {}
     ignored_actors = layer_zone_actors()
     unreal.log(f"Squad collision: {entry['name']} ignores {len(ignored_actors)} layer-specific staging and protection actors.")
@@ -266,15 +410,9 @@ def export_map(entry, spacing, collider_objects=False, water=False):
                          "rowSpacingMeters": dy / 100}, **samples}
     if entry["name"] in DETAIL_BOUNDS_METERS and max(dx, dy) > 100:
         metadata["detail"] = export_detail(world, metadata, x_min, y_min, dx, dy, cache, ignored_actors)
-    output = ROOT / "maps" / entry["name"] / "collision.js"
-    with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=output.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        stream.write("// Generated by tools/export-collision.py.\n")
-        stream.write(f"document.currentScript.collisionData = {json.dumps(metadata, indent=2, allow_nan=False)};\n")
-    try:
-        temporary.replace(output)
-    finally:
-        temporary.unlink(missing_ok=True)
+    if layer_data:
+        metadata["surfaceLayers"] = layer_data
+    write_collision(output, metadata)
     unreal.log(f"Squad collision: wrote {output} ({blocked} blocked, {unknown} unknown of {columns * row_count}).")
 
 
@@ -287,7 +425,7 @@ def main():
         if name not in by_name:
             raise ValueError(f"Unknown map: {name}.")
         export_map(by_name[name], options["spacingMeters"], options.get("colliderObjects", False),
-                   options.get("water", False))
+                   options.get("water", False), options.get("layers", False), options.get("layerBoundsMeters"))
         if options.get("water"):
             unreal.SystemLibrary.collect_garbage()
     unreal.log("Squad collision: completed export.")

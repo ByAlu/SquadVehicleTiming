@@ -14,6 +14,7 @@
   <script src="water-data.js" defer></script>
   <script src="wading-water-data.js" defer></script>
   <script src="collision.js" defer></script>
+  <script src="layered-terrain.js" defer></script>
   <script src="auto-path.js" defer></script>
   <script src="app.js" defer></script>
 </head>
@@ -44,6 +45,7 @@
         <h1 id="estimate-label">Estimated travel time</h1>
         <label class="node-time-toggle"><input id="show-leg-times" type="checkbox"> Show time between nodes</label>
         <p class="detail" id="estimate-path" hidden></p>
+        <label class="vehicle-setting" id="node-surface-field" hidden>Node surface <select id="node-surface"></select></label>
         <p class="detail collision-detail" id="collision-detail" role="status" hidden></p>
         <p class="detail" id="empty-vehicles" hidden>Add a vehicle to compare travel times.</p>
         <ul class="vehicle-comparisons" id="vehicle-comparisons" aria-label="Selected vehicles"></ul>
@@ -53,6 +55,9 @@
       <div class="map-top">
         <div><h2 id="map-heading"></h2><p>Click to select or add nodes. Right-click to remove one. Scroll to zoom.</p></div>
         <div class="tools" role="group" aria-label="Route tools">
+          <label id="map-surface-field" hidden>Map surface
+            <select id="map-surface"><option value="upper">Upper</option><option value="lower">Lower</option></select>
+          </label>
           <button id="terrain-overlay-toggle" type="button" aria-pressed="false" aria-controls="terrain-overlay terrain-key">Terrain overlay</button>
           <button id="height-overlay-toggle" type="button" aria-pressed="false" aria-controls="height-overlay height-key map-cursor-label">Height overlay</button>
           <button id="collision-overlay-toggle" type="button" aria-pressed="false" aria-controls="collision-overlay collision-key map-cursor-label">Collision overlay</button>

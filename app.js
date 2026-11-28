@@ -10,6 +10,10 @@ const addVehicleButton = find("add-vehicle");
 const autoPathButton = find("auto-path");
 const removeAutoPathButton = find("remove-auto-path");
 const autoPathStatus = find("auto-path-status");
+const nodeSurfaceSelect = find("node-surface");
+const nodeSurfaceField = find("node-surface-field");
+const mapSurfaceSelect = find("map-surface");
+const mapSurfaceField = find("map-surface-field");
 const showLegTimes = find("show-leg-times");
 const viewport = find("viewport");
 const stage = find("stage");
@@ -85,6 +89,8 @@ function selectMap() {
   paintedWater = null;
   paintedHeight = null;
   collisionGrid = null;
+  mapSurfaceSelect.value = "upper";
+  mapSurfaceField.hidden = true;
   paintedCollision = null;
   paintedCollisionWater = null;
   terrainStatus = map.sourceLayer ? "loading" : "unavailable";
@@ -122,6 +128,9 @@ function selectMap() {
     Collision.load(map, window.squadWaterData?.[map.name], window.squadWadingWaterData?.[map.name]).then((grid) => {
       if (request !== loadId) return;
       collisionGrid = grid;
+      mapSurfaceField.hidden = !grid.surfaceLayers;
+      paintedTerrain = null;
+      paintedHeight = null;
       collisionStatus = "ready";
       updateMapOverlays();
       collisionEdges.clear();
@@ -142,6 +151,7 @@ function selectMap() {
       terrainStatus = "ready";
       updateMapOverlays();
       collisionEdges.clear();
+      terrainEdges.clear();
       routeEstimates.clear();
       updateEstimate();
       updateButtons();
@@ -189,7 +199,7 @@ function updateTerrainOverlay() {
     terrainOverlayStatus.textContent = terrainStatus === "loading"
       ? "Loading terrain data…" : "Terrain data unavailable for this map.";
   } else if (active && (paintedTerrain !== terrainGrid || paintedWater !== water)) {
-    const surfaces = Terrain.drawSurfaceOverlay(terrainOverlay, terrainGrid, water);
+    const surfaces = Terrain.drawSurfaceOverlay(terrainOverlay, terrainGrid, water, overlayLayers());
     renderOverlayLegend(terrainLegend, (surfaces ?? []).map(([type, color]) => [surfaceName(type), color]));
     terrainOverlayStatus.hidden = Boolean(surfaces?.length);
     if (!surfaces) {
@@ -212,7 +222,7 @@ function updateHeightOverlay() {
   if (!active) return;
 
   if (terrainGrid && paintedHeight !== terrainGrid) {
-    const range = Terrain.drawHeightOverlay(heightOverlay, terrainGrid);
+    const range = Terrain.drawHeightOverlay(heightOverlay, terrainGrid, overlayLayers());
     if (range) {
       find("height-ramp").style.background = range.gradient;
       find("height-min").textContent = `${numeric.format(range.min)} m`;
@@ -246,7 +256,7 @@ function updateCollisionOverlay() {
 
   const water = Collision.waterGrid(terrainGrid, collisionGrid, true);
   if (paintedCollision !== collisionGrid || paintedCollisionWater !== water) {
-    const legend = Collision.drawOverlay(collisionOverlay, collisionGrid, water);
+    const legend = Collision.drawOverlay(collisionOverlay, collisionGrid, water, overlayLayers());
     if (!legend) {
       collisionOverlayStatus.textContent = "Collision overlay unavailable in this browser.";
       return;
@@ -353,6 +363,7 @@ function addVehicle() {
     comparison.model = profile ? drivingModels.get(profile) : null;
     comparison.wadingProfile = profile ?? vehicle.wadingProfile;
     comparison.vehicleWidth = ground ? profile?.widthMeters ?? vehicle.widthMeters ?? 0 : 0;
+    comparison.vehicleHeight = ground ? profile?.heightMeters ?? vehicle.heightMeters ?? 0 : 0;
     comparison.tracked = profile?.tracked ?? (vehicle.type === "Tank" || /track/i.test(vehicle.type));
     const { amphibious, waterMotion } = profile ?? vehicle;
     const calculated = amphibious ? Driving.waterCruiseSpeedKmh(waterMotion) : null;
@@ -365,6 +376,7 @@ function addVehicle() {
     const detail = [vehicle.faction, vehicle.type];
     if (amphibious) detail.push("Amphibious");
     if (ground) detail.push(comparison.vehicleWidth ? `${numeric.format(comparison.vehicleWidth)} m wide` : "Width unavailable");
+    if (ground && comparison.vehicleHeight) detail.push(`${numeric.format(comparison.vehicleHeight)} m tall`);
     card.querySelector(".vehicle-detail").textContent = detail.filter(Boolean).join(" · ");
     speedField.hidden = Boolean(comparison.model);
     refreshVehicleEstimate(vehicleIndex);
@@ -397,32 +409,54 @@ function geometryFor(path, index) {
   return path.flatMap((node) => [...(node.routes?.get(index) ?? []), node]);
 }
 
-function edgeCollision(node, via, amphibious = false, vehicleWidth = 0) {
+function overlayLayers() {
+  const layers = collisionGrid?.surfaceLayers;
+  if (!layers) return null;
+  const { grid } = collisionGrid;
+  const lower = mapSurfaceSelect.value === "lower";
+  return { grid, surfaces: layers.surfaces, at(column, row) {
+    const floors = layers.cells[row * grid.columns + column];
+    return floors?.[lower ? 0 : floors.length - 1];
+  } };
+}
+
+function layeredGraph(options) {
+  return collisionGrid?.surfaceLayers && terrainGrid ?
+    LayeredTerrain.create(terrainGrid, collisionGrid, mapWidth, mapHeight, options) : null;
+}
+
+function edgeCollision(node, via, amphibious = false, vehicleWidth = 0, vehicleHeight = 0) {
   const key = via?.length ? via : node;
   const checks = collisionEdges.get(key) ?? {};
-  const mode = `${amphibious}:${vehicleWidth}`;
+  const mode = `${amphibious}:${vehicleWidth}:${vehicleHeight}`;
   if (!checks[mode]) {
     const points = edgePoints(node, via);
-    const water = Collision.waterGrid(terrainGrid, collisionGrid, amphibious);
-    const flooded = !amphibious && water && Collision.path(points, water) === "blocked";
-    const footprint = Collision.clearance(collisionGrid, mapWidth, mapHeight, vehicleWidth);
-    checks[mode] = flooded ? "water" : Collision.path(points, collisionGrid, amphibious ? water : null, footprint);
+    const graph = layeredGraph({ vehicleWidth, vehicleHeight, waterSpeedKmh: amphibious ? 1 : 0 });
+    if (graph) checks[mode] = graph.path(points);
+    else {
+      const water = Collision.waterGrid(terrainGrid, collisionGrid, amphibious);
+      const flooded = !amphibious && water && Collision.path(points, water) === "blocked";
+      const footprint = Collision.clearance(collisionGrid, mapWidth, mapHeight, vehicleWidth);
+      checks[mode] = flooded ? "water" : Collision.path(points, collisionGrid, amphibious ? water : null, footprint);
+    }
     collisionEdges.set(key, checks);
   }
   return checks[mode];
 }
 
-function pathCollision(path, index, amphibious, vehicleWidth) {
+function pathCollision(path, index, amphibious, vehicleWidth, vehicleHeight) {
   let status = "clear";
   for (const node of path.slice(1)) {
-    const edge = edgeCollision(node, node.routes?.get(index), amphibious, vehicleWidth);
+    const edge = edgeCollision(node, node.routes?.get(index), amphibious, vehicleWidth, vehicleHeight);
     if (edge === "water") return edge;
     if (edge === "blocked" || (edge === "unknown" && status === "clear")) status = edge;
   }
   return status;
 }
 
-function sampleTerrain(points, width, height) {
+function sampleTerrain(points, width, height, options) {
+  const graph = layeredGraph(options);
+  if (graph) return graph.sample(points);
   const heights = Collision.elevations(collisionGrid);
   const ground = heights ? { grid: collisionGrid.grid, heights,
     baseGround: collisionGrid.baseGround, detailBounds: collisionGrid.detailBounds } : null;
@@ -430,7 +464,9 @@ function sampleTerrain(points, width, height) {
   return Terrain.sampleRoute(points, width, height, terrainGrid, ground, water, collisionGrid?.wadingWater);
 }
 
-function samplePathTerrain(path, index, width, height) {
+function samplePathTerrain(path, index, width, height, options) {
+  const graph = layeredGraph(options);
+  if (graph) return graph.sample(geometryFor(path, index));
   const terrain = { pieces: [], sampledMeters: 0, classifiedMeters: 0, waterMeters: 0 };
   for (const node of path.slice(1)) {
     const via = node.routes?.get(index);
@@ -469,10 +505,11 @@ function estimatePath(node, width, height) {
   const pending = [...comparisons].filter(([index]) => !estimates.has(index));
   if (!pending.length) return;
   const path = pathTo(node);
-  for (const [index, { model, speed, ground, tracked, waterSpeedKmh, wadingProfile, vehicleWidth }] of pending) {
+  for (const [index, { model, speed, ground, tracked, waterSpeedKmh, wadingProfile, vehicleWidth, vehicleHeight }] of pending) {
     const distance = width >= 1 && height >= 1 ? RouteMath.routeLength(geometryFor(path, index), width, height) : 0;
-    const collision = ground ? pathCollision(path, index, waterSpeedKmh > 0, vehicleWidth) : null;
-    const { pieces, ...coverage } = distance > 0 && terrainGrid && ground ? samplePathTerrain(path, index, width, height) : {};
+    const collision = ground ? pathCollision(path, index, waterSpeedKmh > 0, vehicleWidth, vehicleHeight) : null;
+    const { pieces, ...coverage } = distance > 0 && terrainGrid && ground ?
+      samplePathTerrain(path, index, width, height, { vehicleWidth, vehicleHeight, waterSpeedKmh }) : {};
     let seconds = null;
     if (distance > 0 && collision !== "blocked" && collision !== "water" && (model || speed >= 0.1)) {
       if (coverage.sampledMeters) {
@@ -495,10 +532,10 @@ function linkEstimate(node, vehicleIndex) {
   const seconds = Number.isFinite(estimate.seconds) && Number.isFinite(startSeconds)
     ? Math.max(0, estimate.seconds - startSeconds) : null;
   const via = node.routes?.get(vehicleIndex);
-  const { ground, waterSpeedKmh, vehicleWidth } = comparisons.get(vehicleIndex);
+  const { ground, waterSpeedKmh, vehicleWidth, vehicleHeight } = comparisons.get(vehicleIndex);
   return {
     seconds,
-    collision: ground ? edgeCollision(node, via, waterSpeedKmh > 0, vehicleWidth) : null,
+    collision: ground ? edgeCollision(node, via, waterSpeedKmh > 0, vehicleWidth, vehicleHeight) : null,
   };
 }
 
@@ -571,6 +608,14 @@ function updateButtons() {
   find("zoom-fit").disabled = !drawnWidth;
   const calibrated = mapWidth >= 1 && mapHeight >= 1;
   const eligible = [...comparisons.values()].some(canAutoRoute);
+  const graph = selectedNode && layeredGraph();
+  const levels = graph ? graph.levels(selectedNode) : [];
+  nodeSurfaceField.hidden = levels.length < 2;
+  if (levels.length >= 2) {
+    nodeSurfaceSelect.replaceChildren(...levels.map((floor, index) =>
+      new Option(`${surfaceLevelName(index, levels.length)} · ${numeric.format(floor.elevation / 10)} m`, index)));
+    nodeSurfaceSelect.value = graph.center(graph.at(selectedNode)).layer;
+  }
   autoPathButton.disabled = !selectedNode?.parent || !terrainGrid || collisionStatus === "loading" || !eligible || !calibrated;
   removeAutoPathButton.hidden = !selectedNode?.routes?.size;
   if (!selectedNode?.parent) autoPathStatus.textContent = "Select a child node to route from its parent.";
@@ -596,6 +641,23 @@ function setLinkRoutes(node, routes) {
   routeChanged();
 }
 
+function surfaceLevelName(index, count) {
+  return index === 0 ? "Lower surface" : index === count - 1 ? "Upper surface" : `Surface ${index + 1}`;
+}
+
+function changeNodeSurface() {
+  if (!selectedNode || nodeSurfaceField.hidden) return;
+  const children = route.filter((node) => node === selectedNode || node.parent === selectedNode);
+  edits.push({ surfaceNode: selectedNode, layer: selectedNode.layer,
+    children: children.map((node) => ({ node, routes: node.routes })), selection: selectedNode });
+  selectedNode.layer = Number(nodeSurfaceSelect.value);
+  for (const node of children) node.routes = undefined;
+  terrainEdges.clear();
+  collisionEdges.clear();
+  routeEstimates.clear();
+  routeChanged();
+}
+
 function autoRouteLink() {
   if (autoPathButton.disabled) return;
   const node = selectedNode;
@@ -603,15 +665,17 @@ function autoRouteLink() {
   const height = mapHeight;
   const endpoints = [node.parent, node];
   const canFloat = [...comparisons.values()].some((comparison) => comparison.waterSpeedKmh > 0 && canAutoRoute(comparison));
+  const graph = layeredGraph({ vehicleHeight: 0.01, waterSpeedKmh: canFloat ? 1 : 0 });
   const water = Collision.waterGrid(terrainGrid, collisionGrid, canFloat);
-  const flooded = !canFloat && water && endpoints.find((point) => Collision.segment(point, point, water) === "blocked");
+  const flooded = !canFloat && endpoints.find((point) => graph ? graph.status(graph.at(point)) === "water" :
+    water && Collision.segment(point, point, water) === "blocked");
   if (flooded) {
     autoPathStatus.textContent = `Node ${route.indexOf(flooded) + 1} is in water. Place it on clear ground.`;
     return;
   }
   if (collisionGrid) {
     const unavailable = endpoints.findIndex((point) =>
-      Collision.segment(point, point, collisionGrid, canFloat ? water : null) !== "clear");
+      (graph ? graph.status(graph.at(point)) : Collision.segment(point, point, collisionGrid, canFloat ? water : null)) !== "clear");
     if (unavailable >= 0) {
       const number = route.indexOf(endpoints[unavailable]) + 1;
       autoPathStatus.textContent = `Node ${number} is in a blocked or unsampled collision cell. Place it on clear ground.`;
@@ -619,7 +683,7 @@ function autoRouteLink() {
     }
   }
   const routes = new Map(node.routes);
-  const searchesByWidth = new Map();
+  const searchesByDimensions = new Map();
   let routed = 0;
   let detours = 0;
   let failures = 0;
@@ -627,18 +691,19 @@ function autoRouteLink() {
   const hasWading = collisionGrid?.wadingWater || terrainGrid.surfaces.some(({ type }) => type === "Water");
   for (const [index, comparison] of comparisons) {
     if (!canAutoRoute(comparison)) continue;
-    const { tracked, model, speed, waterSpeedKmh, wadingProfile, vehicleWidth } = comparison;
+    const { tracked, model, speed, waterSpeedKmh, wadingProfile, vehicleWidth, vehicleHeight } = comparison;
     const speedKmh = model ? model.samples.at(-1).speed * 3.6 : speed;
     // The fixed wading cap changes route costs relative to each vehicle's top speed.
     const key = hasWading ? (wadingProfile ?? `${tracked}:${speedKmh}:${waterSpeedKmh}`) : `${tracked}:${waterSpeedKmh / speedKmh}`;
-    const searches = searchesByWidth.get(vehicleWidth) ?? new Map();
-    searchesByWidth.set(vehicleWidth, searches);
+    const dimensions = `${vehicleWidth}:${vehicleHeight}`;
+    const searches = searchesByDimensions.get(dimensions) ?? new Map();
+    searchesByDimensions.set(dimensions, searches);
     if (!searches.has(key)) {
-      const result = AutoPath.find(node.parent, node, terrainGrid, width, height, {
-        tracked, speedKmh, waterSpeedKmh, collision: collisionGrid, profile: wadingProfile, vehicleWidth,
-      });
-      const straight = result?.direct && result.via.length ? sampleTerrain(edgePoints(node), width, height).pieces : null;
-      const detour = straight ? sampleTerrain(edgePoints(node, result.via), width, height).pieces : null;
+      const options = { tracked, speedKmh, waterSpeedKmh, collision: collisionGrid, profile: wadingProfile,
+        vehicleWidth, vehicleHeight };
+      const result = AutoPath.find(node.parent, node, terrainGrid, width, height, options);
+      const straight = result?.direct && result.via.length ? sampleTerrain(edgePoints(node), width, height, options).pieces : null;
+      const detour = straight ? sampleTerrain(edgePoints(node, result.via), width, height, options).pieces : null;
       searches.set(key, { result, straight, detour });
     }
     const { result, straight, detour } = searches.get(key);
@@ -655,7 +720,8 @@ function autoRouteLink() {
     routed++;
     if (via.length) detours++;
     const previous = routes.get(index);
-    if (!previous || previous.length !== via.length || previous.some(({ x, y }, point) => x !== via[point].x || y !== via[point].y)) {
+    if (!previous || previous.length !== via.length || previous.some(({ x, y, layer }, point) =>
+      x !== via[point].x || y !== via[point].y || layer !== via[point].layer)) {
       routes.set(index, via);
       changed = true;
     }
@@ -787,10 +853,10 @@ function renderRoute() {
     const straight = pathData(edgePoints(node));
     const hasAutoRoute = [...comparisons.keys()].some((index) => node.routes?.has(index));
     let hasManual = !comparisons.size && edgeCollision(node) !== "water";
-    for (const [index, { color, ground, waterSpeedKmh, vehicleWidth }] of comparisons) {
+    for (const [index, { color, ground, waterSpeedKmh, vehicleWidth, vehicleHeight }] of comparisons) {
       const via = node.routes?.get(index);
       if (!via && hasAutoRoute) continue;
-      const obstruction = ground ? edgeCollision(node, via, waterSpeedKmh > 0, vehicleWidth) : null;
+      const obstruction = ground ? edgeCollision(node, via, waterSpeedKmh > 0, vehicleWidth, vehicleHeight) : null;
       if (obstruction === "water") continue;
       const d = via ? pathData(edgePoints(node, via)) : straight;
       if (via) {
@@ -847,8 +913,14 @@ function clearRoute() {
 function undo() {
   finishGesture();
   if (!edits.length) return;
-  const { index, removed, children, selection, rerouted, routes } = edits.pop();
-  if (rerouted) {
+  const { index, removed, children, selection, rerouted, routes, surfaceNode, layer } = edits.pop();
+  if (surfaceNode) {
+    surfaceNode.layer = layer;
+    for (const child of children) child.node.routes = child.routes;
+    terrainEdges.clear();
+    collisionEdges.clear();
+    routeEstimates.clear();
+  } else if (rerouted) {
     forgetAutoRoutes(rerouted);
     rerouted.routes = routes;
   } else if (removed) {
@@ -962,29 +1034,38 @@ function updateMapCursorLabel() {
     return;
   }
   const lines = [];
+  const layers = overlayLayers();
+  const floor = layers?.at(Math.min(layers.grid.columns - 1, Math.floor(normalized.x * layers.grid.columns)),
+    Math.min(layers.grid.rows - 1, Math.floor(normalized.y * layers.grid.rows)));
   if (showTerrain) {
-    const surface = Terrain.surfaceAt(normalized.x, normalized.y, paintedTerrain, paintedWater);
+    const surface = floor ? floor[5] >= 150 ? { type: "Water" } : layers.surfaces[floor[3]] :
+      Terrain.surfaceAt(normalized.x, normalized.y, paintedTerrain, paintedWater);
     lines.push(surface ? surfaceName(surface.type) : "No terrain sample");
   }
   if (showHeight) {
-    const height = Terrain.elevationAt(normalized.x, normalized.y, paintedHeight);
+    const height = floor ? floor[0] / 10 : Terrain.elevationAt(normalized.x, normalized.y, paintedHeight);
     lines.push(height === null ? "No elevation sample" : `Elevation · ${numeric.format(height)} m`);
   }
   if (showCollision) {
-    const status = Collision.overlayLabelAt(normalized.x, normalized.y, paintedCollision, paintedCollisionWater);
+    const status = Collision.overlayLabelAt(normalized.x, normalized.y, paintedCollision, paintedCollisionWater, layers);
     lines.push(`Collision · ${status}`);
+    if (floor?.[4] > 0) lines.push(`Clearance · ${numeric.format(floor[4] / 100)} m`);
   }
   if (showSpeed) {
     if (!comparisons.size) {
       lines.push("Add a vehicle to see tile speeds");
     } else {
       const water = Collision.waterGrid(terrainGrid, collisionGrid);
-      const deepWater = water && Collision.segment(normalized, normalized, water) === "blocked";
+      const deepWater = floor ? floor[5] >= 150 : water && Collision.segment(normalized, normalized, water) === "blocked";
       const obstruction = Collision.segment(normalized, normalized, collisionGrid);
       const surface = terrainGrid && Terrain.surfaceAt(normalized.x, normalized.y, terrainGrid, collisionGrid?.water);
       const wadingDepthCm = Terrain.wadingDepthAt(normalized.x, normalized.y, collisionGrid?.wadingWater, surface);
       for (const comparison of comparisons.values()) {
-        const result = tileSpeedLabel(comparison, surface, deepWater, wadingDepthCm, obstruction);
+        const requiredHeight = Math.ceil(comparison.vehicleHeight * 100) || 245;
+        const headroom = requiredHeight + (deepWater && comparison.waterSpeedKmh > 0 ? floor?.[5] ?? 0 : 0);
+        const blocked = floor ? floor[4] !== null && floor[4] < headroom ? "blocked" : "clear" : obstruction;
+        const result = tileSpeedLabel(comparison, floor ? layers.surfaces[floor[3]] : surface,
+          deepWater, floor ? floor[5] : wadingDepthCm, blocked);
         lines.push(`${comparison.vehicle.name} · ${result}`);
       }
     }
@@ -1021,6 +1102,8 @@ function selectOrAddNode(point) {
   } else {
     edits.push({ index: route.length, selection: selectedNode });
     selectedNode = { ...point, parent: selectedNode };
+    const levels = layeredGraph()?.levels(point);
+    if (levels?.length > 1) selectedNode.layer = mapSurfaceSelect.value === "lower" ? 0 : levels.length - 1;
     route.push(selectedNode);
   }
   routeChanged();
@@ -1178,6 +1261,11 @@ if (sdk?.maps.length && vehicles?.length) {
   addVehicleButton.addEventListener("click", addVehicle);
   autoPathButton.addEventListener("click", autoRouteLink);
   removeAutoPathButton.addEventListener("click", removeAutoRoute);
+  nodeSurfaceSelect.addEventListener("change", changeNodeSurface);
+  mapSurfaceSelect.addEventListener("change", () => {
+    paintedTerrain = paintedHeight = paintedCollision = null;
+    updateMapOverlays();
+  });
   showLegTimes.addEventListener("change", updateEstimate);
   terrainOverlayToggle.addEventListener("click", () => {
     const active = terrainOverlayToggle.getAttribute("aria-pressed") !== "true";

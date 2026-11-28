@@ -9,6 +9,54 @@ const { gzipSync } = require("node:zlib");
 const AutoPath = require("../auto-path.js");
 const Collision = require("../collision.js");
 const Terrain = require("../terrain.js");
+const LayeredTerrain = require("../layered-terrain.js");
+
+test("stacked crossings keep the deck and underpass separate and apply vehicle headroom", () => {
+  const columns = 9;
+  const grid = { columns, rows: columns };
+  const terrain = { grid, surfaces: [{ type: "Dirt" }, { type: "Concrete" }],
+    rows: Array.from({ length: columns }, (_, y) =>
+      Array.from({ length: columns }, () => [y === 4 ? 40 : 0, 0, 0, y === 4 ? 1 : 0])) };
+  const collision = { grid, rows: Array.from({ length: columns }, (_, y) => y === 4 ? "........." : "####.####"),
+    surfaceLayers: { surfaces: terrain.surfaces, cells: { 40: [[0, 0, 0, 0, 250, 0], [40, 0, 0, 1, null, 0]] } } };
+  const point = (x, y, layer) => ({ x: (x + 0.5) / columns, y: (y + 0.5) / columns, layer });
+  const options = { collision, speedKmh: 40, vehicleWidth: 0.8, vehicleHeight: 2.2 };
+  const lower = [point(4, 0), point(4, 8)];
+  const upper = [point(0, 4), point(8, 4)];
+  assert.ok(AutoPath.find(...lower, terrain, 9, 9, options)?.direct);
+  assert.ok(AutoPath.find(...upper, terrain, 9, 9, options)?.direct);
+  assert.equal(AutoPath.find(...lower, terrain, 9, 9, { ...options, vehicleHeight: 2.8 }), null);
+  assert.ok(AutoPath.find(...upper, terrain, 9, 9, { ...options, vehicleHeight: 2.8 })?.direct);
+  assert.equal(AutoPath.find(point(4, 4, 0), point(4, 4, 1), terrain, 9, 9, options), null);
+  assert.equal(AutoPath.find(lower[0], upper[1], terrain, 9, 9, options), null);
+  const graph = LayeredTerrain.create(terrain, collision, 9, 9, options);
+  assert.deepEqual(new Set(graph.sample(lower).pieces.map(({ surface }) => surface.type)), new Set(["Dirt"]));
+  assert.deepEqual(new Set(graph.sample(upper).pieces.map(({ surface }) => surface.type)), new Set(["Concrete"]));
+
+  collision.surfaceLayers.cells[40][0][5] = 200;
+  assert.equal(graph.path(lower), "water");
+  assert.equal(graph.path(upper), "clear");
+  assert.ok(AutoPath.find(...upper, terrain, 9, 9, options)?.direct);
+});
+
+test("layer-aware detours can follow ramps even when the local floor index changes", () => {
+  const grid = { columns: 5, rows: 3, columnSpacingMeters: 1, rowSpacingMeters: 1 };
+  const terrain = { grid, surfaces: [{ type: "Dirt" }], rows: [
+    [[0, 0, 0, 0], [3, 0, 0, 0], [6, 0, 0, 0], [9, 0, 0, 0], [12, 0, 0, 0]],
+    [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [12, 0, 0, 0]],
+    Array(5).fill([0, 0, 0, 0]),
+  ] };
+  const collision = { grid, rows: [".....", ".###.", "#####"],
+    surfaceLayers: { surfaces: terrain.surfaces, cells: { 4: [[0, 0, 0, 0, 110, 0], [12, 0, 0, 0, null, 0]] } } };
+  const start = { x: 0.1, y: 0.5 };
+  const end = { x: 0.9, y: 0.5 };
+  const options = { collision, speedKmh: 32, vehicleHeight: 1.8 };
+  const result = AutoPath.find(start, end, terrain, 5, 3, options);
+  assert.ok(result?.via.some(({ layer }) => layer === 1));
+  assert.equal(result.direct, false);
+  const graph = LayeredTerrain.create(terrain, collision, 5, 3, options);
+  assert.equal(graph.path([start, ...result.via, end]), "clear");
+});
 
 test("auto-routing finds a clear detour through the Logar Valley compound", async (t) => {
   const name = "Logar Valley";

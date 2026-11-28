@@ -73,6 +73,21 @@ Route validation and auto-routing approximate the vehicle footprint as a circle 
 
 When Harju is exported at coarser spacing, the exporter includes a 1 m detail grid for the bridge and approaches. The collision overlay and vehicle routing use these finer samples for the deck, handrails, and water around the crossing.
 
+### Stacked driving surfaces
+
+The 1 m collision bundles for Harju's bridge and Al Basrah's pipeline area include SDK samples on multiple levels where the exporter finds separate floors. Use **Map surface** to show the upper or lower terrain, elevation, and collision overlays. New nodes use the displayed level where both are present. Select an existing node and use **Node surface** to change its level.
+
+The dense grid still provides the usual single-surface cells. Sparse `surfaceLayers.cells` entries use flattened cell offsets and store floors in ascending elevation order. Each floor stores elevation in decimeters, two slope components per thousand, a material index, clearance in centimeters, and water depth in centimeters. Zero clearance represents a solid obstruction at the foot of the probe. A null clearance means the upward probe was clear through 12 m. The collision overlay uses the standard 2.45 m clearance probe threshold. Routing uses the vehicle's SDK height where available and uses 2.45 m otherwise.
+
+Routing matches geometrically continuous surfaces in adjacent cells. Stacked floors in the same cell have separate route states. Vehicles can change floors by following a continuous approach such as a ramp. Water and clearance checks apply to the floor on the route.
+
+Refresh the default layered regions with the SDK. To export a different region, supply its left, top, right, and bottom offsets in meters from the minimap's upper left. The layer export updates the existing 1 m collision bundle. It detects landscape, recognized roads and bridges, and meshes named for tunnel floors or ground.
+
+```powershell
+.\tools\export-collision.ps1 -Map Harju -Layers
+.\tools\export-collision.ps1 -Map Harju -Layers -LayerBoundsMeters 2392,1528,2540,1652
+```
+
 The deep-water mask uses the SDK water collision channel and compares each water surface with the sampled ground or bridge deck. Non-amphibious ground routes avoid water at least 1.5 m deep and water where the scan found no support. They can cross shallower water when the collision grid shows clear ground. When a depth scan is unavailable, the planner uses the terrain scan's Water classification as a fallback. Manual links through blocked water hide the route line and ETA.
 
 The wading grid stores SDK water depth above sampled ground or a bridge deck in centimeters, starting at 10 cm. The speed overlay and route estimates use each wheeled vehicle's SDK wheel diameter as the estimated tire height, using the smallest diameter when wheel sizes differ. Wheeled vehicles can use up to second gear in water up to tire height and first gear above it. The gear ratio and RPM limit give an estimated speed cap, and any lower terrain speed still applies. Vehicles without a full driving model use their available SDK wheel and gear data. Unlinked TAPV M2, BTR-80, and open-door M1151 entries use their matching SDK chassis for wading. For the CTM131 Transport QJY88, the first-gear estimate is capped at the observed 14 km/h from the Al Basrah ford. Tracked vehicles and tiles without measured depth use the 14 km/h wading estimate. Auto-routing uses the same limits when comparing a ford with a land detour.

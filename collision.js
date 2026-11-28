@@ -37,6 +37,19 @@ const Collision = (() => {
             throw new Error("Collision grid does not match the selected map.");
           }
           elevations(data);
+          const layers = data.surfaceLayers;
+          if (layers && (data.detail || !Array.isArray(layers.surfaces) ||
+              !layers.cells || Array.isArray(layers.cells) ||
+              !Object.entries(layers.cells).every(([index, floors]) =>
+                /^(0|[1-9]\d*)$/.test(index) && Number(index) < data.grid.columns * data.grid.rows &&
+                Array.isArray(floors) && floors.length > 0 && floors.every((floor, level) =>
+                  Array.isArray(floor) && floor.length === 6 &&
+                  floor.slice(0, 4).every(Number.isInteger) && layers.surfaces[floor[3]] &&
+                  (!level || floors[level - 1][0] < floor[0]) &&
+                  (floor[4] === null || Number.isInteger(floor[4]) && floor[4] >= 0) &&
+                  Number.isInteger(floor[5]) && floor[5] >= 0)))) {
+            throw new Error("Invalid stacked surface samples.");
+          }
           if (water) data.water = decodeWater(data.grid, water);
           if (wadingWater?.length > 2) data.wadingWater = await decodeWadingWater(data.grid, wadingWater);
           resolve(data.detail ? refineGrid(data) : data);
@@ -171,22 +184,27 @@ const Collision = (() => {
     return alignedWaterByCollision.get(collision);
   }
 
-  function overlayCell(column, row, data, water) {
+  function overlayCell(column, row, data, water, layers) {
+    const floor = layers?.at(column, row);
+    if (floor) {
+      if (floor[4] !== null && floor[4] < 245) return "blocked";
+      return floor[5] >= 150 ? "water" : "clear";
+    }
     const cell = data.rows[row][column];
     if (cell === "#") return "blocked";
     if (water?.rows[row]?.[column] === "#") return "water";
     return cell === "." ? "clear" : "unknown";
   }
 
-  function overlayLabelAt(x, y, data, water = data.water) {
+  function overlayLabelAt(x, y, data, water = data.water, layers = null) {
     if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return null;
     const { columns, rows } = data.grid;
     const column = Math.min(columns - 1, Math.floor(x * columns));
     const row = Math.min(rows - 1, Math.floor(y * rows));
-    return overlayTypes[overlayCell(column, row, data, water)].label;
+    return overlayTypes[overlayCell(column, row, data, water, layers)].label;
   }
 
-  function drawOverlay(canvas, data, water = data.water) {
+  function drawOverlay(canvas, data, water = data.water, layers = null) {
     const context = canvas.getContext("2d");
     if (!context) return null;
     const { columns, rows } = data.grid;
@@ -197,7 +215,7 @@ const Collision = (() => {
       [type, Number.parseInt(color.slice(1), 16)]));
     for (let row = 0; row < rows; row++) {
       for (let column = 0; column < columns; column++) {
-        const type = overlayCell(column, row, data, water);
+        const type = overlayCell(column, row, data, water, layers);
         if (type === "clear") continue;
         const rgb = colors[type];
         const offset = (row * columns + column) * 4;
@@ -220,7 +238,7 @@ const Collision = (() => {
     const radiusSquared = radius * radius;
     const stepCells = new Map();
 
-    function sweep(ax, ay, bx, by, visit, clip) {
+    function sweep(ax, ay, bx, by, visit, clip, allCells = false) {
       const dx = bx - ax;
       const dy = by - ay;
       const lengthSquared = dx * dx + dy * dy;
@@ -254,7 +272,7 @@ const Collision = (() => {
         const rightmost = Math.floor((Math.max(x1, x2) + radius) / width);
         for (let column = clip ? Math.max(0, leftmost) : leftmost;
           column <= (clip ? Math.min(columns - 1, rightmost) : rightmost); column++) {
-          if (clip && data.rows[row][column] !== "#") continue;
+          if (clip && !allCells && data.rows[row][column] !== "#") continue;
           const left = column * width;
           const right = left + width;
           // Expanding a cell by the vehicle radius adds two strips and four rounded corners.
@@ -270,6 +288,8 @@ const Collision = (() => {
 
     return {
       blocksSegment: (a, b) => sweep(a.x * mapWidth, a.y * mapHeight, b.x * mapWidth, b.y * mapHeight, () => true, true),
+      blocksLayeredSegment: (a, b, visit) =>
+        sweep(a.x * mapWidth, a.y * mapHeight, b.x * mapWidth, b.y * mapHeight, visit, true, true),
       blocksStep(x, y, dx, dy) {
         const key = (dy + 1) * 3 + dx + 1;
         if (!stepCells.has(key)) {

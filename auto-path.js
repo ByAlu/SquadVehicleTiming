@@ -3,6 +3,7 @@
 const AutoPath = (() => {
   const terrainMath = typeof module === "undefined" ? Terrain : require("./terrain.js");
   const collisionMath = typeof module === "undefined" ? Collision : require("./collision.js");
+  const layeredTerrain = typeof module === "undefined" ? LayeredTerrain : require("./layered-terrain.js");
   const directions = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]];
 
   class MinQueue {
@@ -39,8 +40,92 @@ const AutoPath = (() => {
     }
   }
 
-  function find(start, end, terrain, width, height, { tracked, speedKmh, waterSpeedKmh, collision, profile, vehicleWidth }) {
+  function findLayered(start, end, terrain, width, height, options) {
+    const { collision, tracked, speedKmh, waterSpeedKmh, profile } = options;
+    const graph = layeredTerrain.create(terrain, collision, width, height, options);
+    const from = graph.at(start);
+    const to = graph.at(end);
+    if (graph.status(from) !== "clear" || graph.status(to) !== "clear") return null;
+    const direct = graph.segment(start, end) === "clear";
+    const fallback = direct ? { via: [], direct: true } : null;
+    if (from === to || graph.segment(start, graph.center(from)) !== "clear" ||
+        graph.segment(graph.center(to), end) !== "clear") return fallback;
+    const { columns, rows } = collision.grid;
+    const size = columns * rows;
+    const costs = new Float64Array(size);
+    const previous = new Int32Array(size);
+    const upperCosts = new Map();
+    const upperPrevious = new Map();
+    const costAt = (id) => id < size ? costs[id] : upperCosts.get(id);
+    const predecessor = (id) => id < size ? previous[id] : upperPrevious.get(id);
+    const dxMeters = width / columns;
+    const dyMeters = height / rows;
+    const goalX = graph.columnOf(to);
+    const goalY = graph.rowOf(to);
+    const fastest = Math.max(waterSpeedKmh || 0, speedKmh * terrainMath.paceForGrade(-terrainMath.maxGrade, 1)) / 3.6;
+    const heuristic = (x, y) => Math.hypot((x - goalX) * dxMeters, (y - goalY) * dyMeters) / fastest;
+    const steps = directions.map(([x, y]) => ({ x, y, distance: Math.hypot(x * dxMeters, y * dyMeters) }));
+    const queue = new MinQueue();
+    queue.push({ id: from, time: 0, cost: heuristic(graph.columnOf(from), graph.rowOf(from)) });
+
+    function speedAt(floor, grade) {
+      if (floor.water) return waterSpeedKmh / 3.6;
+      const pace = terrainMath.paceForSurface(floor.surface, tracked);
+      return Math.min(speedKmh * terrainMath.paceForGrade(grade, pace),
+        terrainMath.wadingSpeedLimitKmh(floor.depth, profile)) / 3.6;
+    }
+
+    while (queue.entries.length) {
+      const { id, time } = queue.pop();
+      if (id !== from && time !== costAt(id)) continue;
+      if (id === to) {
+        const chain = [];
+        for (let current = id; current !== from; current = predecessor(current)) chain.push(graph.center(current));
+        chain.push(graph.center(from));
+        chain.reverse();
+        const via = chain.filter((point, index) => {
+          if (index === 0 || index === chain.length - 1) return true;
+          const a = chain[index - 1];
+          const b = chain[index + 1];
+          return a.layer !== point.layer || b.layer !== point.layer ||
+            Math.abs(2 * point.x - a.x - b.x) > 1e-10 || Math.abs(2 * point.y - a.y - b.y) > 1e-10;
+        }).filter((point) => ![start, end].some((endpoint) => point.x === endpoint.x && point.y === endpoint.y));
+        if (graph.path([start, ...via, end]) === "clear") return { via, direct };
+        const detailed = chain.filter((point) => ![start, end].some((endpoint) =>
+          point.x === endpoint.x && point.y === endpoint.y));
+        return graph.path([start, ...detailed, end]) === "clear" ? { via: detailed, direct } : fallback;
+      }
+      const x = graph.columnOf(id);
+      const y = graph.rowOf(id);
+      const floor = graph.info(id);
+      const z = graph.elevation(floor);
+      for (const { x: sx, y: sy, distance } of steps) {
+        const next = graph.step(id, x + sx, y + sy);
+        if (next === from || graph.status(next) !== "clear" ||
+            graph.widthBlocked(graph.center(id), graph.center(next), id, next)) continue;
+        const target = graph.info(next);
+        const targetZ = graph.elevation(target);
+        const grade = (floor.water && target.water) || z === null || targetZ === null ? 0 : Math.min(terrainMath.maxGrade,
+          Math.max(-terrainMath.maxGrade, (targetZ - z) / (10 * distance)));
+        const spent = time + distance * Math.hypot(1, grade) * (1 / speedAt(floor, grade) + 1 / speedAt(target, grade)) / 2;
+        if (costAt(next) && costAt(next) <= spent) continue;
+        if (next < size) {
+          costs[next] = spent;
+          previous[next] = id;
+        } else {
+          upperCosts.set(next, spent);
+          upperPrevious.set(next, id);
+        }
+        queue.push({ id: next, time: spent, cost: spent + heuristic(x + sx, y + sy) });
+      }
+    }
+    return fallback;
+  }
+
+  function find(start, end, terrain, width, height, options) {
+    const { tracked, speedKmh, waterSpeedKmh, collision, profile, vehicleWidth } = options;
     if (!(width > 0 && height > 0 && speedKmh > 0) || !terrain) return null;
+    if (collision?.surfaceLayers) return findLayered(start, end, terrain, width, height, options);
     const searchGrid = collision?.grid ?? terrain.grid;
     const { columns, rows } = searchGrid;
     const waterSpeed = waterSpeedKmh > 0 ? waterSpeedKmh / 3.6 : 0;
