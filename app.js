@@ -77,6 +77,7 @@ let collisionStatus = "unavailable";
 let paintedCollision = null;
 let paintedCollisionWater = null;
 let selectedNode = null;
+let routeSearch = null;
 
 function selectMap() {
   finishGesture();
@@ -306,6 +307,7 @@ function nextVehicleColor() {
 }
 
 function refreshVehicleEstimate(index) {
+  cancelAutoRoute();
   for (const estimates of routeEstimates.values()) estimates.delete(index);
   updateEstimate();
   updateButtons();
@@ -616,9 +618,11 @@ function updateButtons() {
       new Option(`${surfaceLevelName(index, levels.length)} · ${numeric.format(floor.elevation / 10)} m`, index)));
     nodeSurfaceSelect.value = graph.center(graph.at(selectedNode)).layer;
   }
-  autoPathButton.disabled = !selectedNode?.parent || !terrainGrid || collisionStatus === "loading" || !eligible || !calibrated;
+  autoPathButton.disabled = Boolean(routeSearch) || !selectedNode?.parent || !terrainGrid ||
+    collisionStatus === "loading" || !eligible || !calibrated;
   removeAutoPathButton.hidden = !selectedNode?.routes?.size;
-  if (!selectedNode?.parent) autoPathStatus.textContent = "Select a child node to route from its parent.";
+  if (routeSearch) autoPathStatus.textContent = "Finding route…";
+  else if (!selectedNode?.parent) autoPathStatus.textContent = "Select a child node to route from its parent.";
   else if (!calibrated) autoPathStatus.textContent = "Auto-routing needs SDK dimensions for this map.";
   else if (!terrainGrid) autoPathStatus.textContent = terrainStatus === "loading" ? "Loading terrain…" : "Auto-routing needs terrain data for this map.";
   else if (collisionStatus === "loading") autoPathStatus.textContent = "Loading collision data…";
@@ -658,7 +662,7 @@ function changeNodeSurface() {
   routeChanged();
 }
 
-function autoRouteLink() {
+async function autoRouteLink() {
   if (autoPathButton.disabled) return;
   const node = selectedNode;
   const width = mapWidth;
@@ -682,11 +686,49 @@ function autoRouteLink() {
       return;
     }
   }
+  const search = new AbortController();
+  routeSearch = search;
+  updateButtons();
+  let result;
+  try {
+    result = await findLinkRoutes(node, width, height, search.signal);
+  } catch (error) {
+    if (!search.signal.aborted) console.error("Auto-route failed", error);
+  } finally {
+    if (routeSearch === search) {
+      routeSearch = null;
+      updateButtons();
+    }
+  }
+  if (search.signal.aborted) return;
+  if (!result) {
+    autoPathStatus.textContent = "Auto-routing failed. Try the link again.";
+    return;
+  }
+  const { routes, changed, routed, detours, failures, limited } = result;
+  if (!routed) {
+    autoPathStatus.textContent = limited ? "Search limit reached. Try a shorter link." :
+      "No route found through sampled terrain and collision cells. Try a different pair of nodes.";
+    return;
+  }
+  if (changed) setLinkRoutes(node, routes);
+  const failed = failures ? ` No route for ${failures}.` : "";
+  const stopped = limited ? ` Search limit reached for ${limited}. Try a shorter link.` : "";
+  autoPathStatus.textContent = `Routed ${routed} ground ${routed === 1 ? "vehicle" : "vehicles"}. ${detours} using a detour.${failed}${stopped}`;
+}
+
+function cancelAutoRoute() {
+  routeSearch?.abort();
+  routeSearch = null;
+}
+
+async function findLinkRoutes(node, width, height, signal) {
   const routes = new Map(node.routes);
   const searchesByDimensions = new Map();
   let routed = 0;
   let detours = 0;
   let failures = 0;
+  let limited = 0;
   let changed = false;
   const hasWading = collisionGrid?.wadingWater || terrainGrid.surfaces.some(({ type }) => type === "Water");
   for (const [index, comparison] of comparisons) {
@@ -700,13 +742,18 @@ function autoRouteLink() {
     searchesByDimensions.set(dimensions, searches);
     if (!searches.has(key)) {
       const options = { tracked, speedKmh, waterSpeedKmh, collision: collisionGrid, profile: wadingProfile,
-        vehicleWidth, vehicleHeight };
-      const result = AutoPath.find(node.parent, node, terrainGrid, width, height, options);
+        vehicleWidth, vehicleHeight, signal };
+      const result = await AutoPath.findAsync(node.parent, node, terrainGrid, width, height, options);
+      if (signal.aborted) return null;
       const straight = result?.direct && result.via.length ? sampleTerrain(edgePoints(node), width, height, options).pieces : null;
       const detour = straight ? sampleTerrain(edgePoints(node, result.via), width, height, options).pieces : null;
       searches.set(key, { result, straight, detour });
     }
     const { result, straight, detour } = searches.get(key);
+    if (result?.limit) {
+      limited++;
+      continue;
+    }
     if (!result) {
       failures++;
       continue;
@@ -726,13 +773,7 @@ function autoRouteLink() {
       changed = true;
     }
   }
-  if (!routed) {
-    autoPathStatus.textContent = "No route found through sampled terrain and collision cells. Try a different pair of nodes.";
-    return;
-  }
-  if (changed) setLinkRoutes(node, routes);
-  const failed = failures ? ` No route for ${failures}.` : "";
-  autoPathStatus.textContent = `Routed ${routed} ground ${routed === 1 ? "vehicle" : "vehicles"}. ${detours} using a detour.${failed}`;
+  return { routes, changed, routed, detours, failures, limited };
 }
 
 function removeAutoRoute() {
@@ -893,6 +934,7 @@ function renderRoute() {
 }
 
 function routeChanged() {
+  cancelAutoRoute();
   const number = route.indexOf(selectedNode) + 1;
   find("route-status").textContent = number ? `Node ${number} selected · ${route.length} ${route.length === 1 ? "node" : "nodes"}` : "Add node 1.";
   updateEstimate();

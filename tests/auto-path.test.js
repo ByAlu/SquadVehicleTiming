@@ -39,7 +39,7 @@ test("stacked crossings keep the deck and underpass separate and apply vehicle h
   assert.ok(AutoPath.find(...upper, terrain, 9, 9, options)?.direct);
 });
 
-test("layer-aware detours can follow ramps even when the local floor index changes", () => {
+test("layer-aware detours can follow ramps even when the local floor index changes", async () => {
   const grid = { columns: 5, rows: 3, columnSpacingMeters: 1, rowSpacingMeters: 1 };
   const terrain = { grid, surfaces: [{ type: "Dirt" }], rows: [
     [[0, 0, 0, 0], [3, 0, 0, 0], [6, 0, 0, 0], [9, 0, 0, 0], [12, 0, 0, 0]],
@@ -56,6 +56,11 @@ test("layer-aware detours can follow ramps even when the local floor index chang
   assert.equal(result.direct, false);
   const graph = LayeredTerrain.create(terrain, collision, 5, 3, options);
   assert.equal(graph.path([start, ...result.via, end]), "clear");
+  assert.deepEqual(await AutoPath.findAsync(start, end, terrain, 5, 3, options), result);
+  const controller = new AbortController();
+  const pending = AutoPath.findAsync(start, end, terrain, 5, 3, { ...options, signal: controller.signal });
+  controller.abort();
+  assert.equal(await pending, null);
 });
 
 test("auto-routing finds a clear detour through the Logar Valley compound", async (t) => {
@@ -375,6 +380,30 @@ test("Harju routes across the 1 m bridge deck while retaining handrail collision
   const straight = [center(2430, 1597), center(2500, 1568)];
   assert.equal(Collision.path(straight, collision), "clear");
   assert.equal(Collision.path(straight, collision.water), "clear");
+
+  await t.test("the ASLAV can detour under the eastern bridge", async () => {
+    const start = { x: 0.6697566361178486, y: 0.38543254886000616 };
+    const end = { x: 0.69702148850336, y: 0.3683367494636855 };
+    const width = columns * columnSpacingMeters;
+    const height = rows * rowSpacingMeters;
+    const options = { collision, speedKmh: 102.22, waterSpeedKmh: 14.8, vehicleWidth: 2.62, vehicleHeight: 2 };
+    const graph = LayeredTerrain.create(terrain, collision, width, height, options);
+    const [riverbed, deck] = graph.levels(center(2749, 1522));
+    assert.ok(riverbed.water && !riverbed.blocked);
+    assert.equal(deck.surface.type, "Asphalt");
+    const result = await AutoPath.findAsync(start, end, terrain, width, height, options);
+    assert.ok(result?.via.length);
+    const points = [start, ...result.via, end];
+    assert.equal(graph.path(points), "clear");
+    assert.ok(graph.sample(points).waterMeters >= 130);
+    let passedUnderDeck = false;
+    for (let i = 1; i < points.length; i++) {
+      graph.segment(points[i - 1], points[i], (floor) => {
+        if (floor.water && floor.clearance > 0) passedUnderDeck = true;
+      });
+    }
+    assert.ok(passedUnderDeck);
+  });
 });
 
 test("Gorodok allows a ford below the 150 cm water threshold", async (t) => {

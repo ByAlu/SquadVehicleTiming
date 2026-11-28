@@ -75,7 +75,7 @@ When Harju is exported at coarser spacing, the exporter includes a 1 m detail gr
 
 ### Stacked driving surfaces
 
-The 1 m collision bundles for Harju's bridge and Al Basrah's pipeline area include SDK samples on multiple levels where the exporter finds separate floors. Use **Map surface** to show the upper or lower terrain, elevation, and collision overlays. New nodes use the displayed level where both are present. Select an existing node and use **Node surface** to change its level.
+The 1 m collision bundles for both Harju bridge crossings and Al Basrah's pipeline area include SDK samples on multiple levels where the exporter finds separate floors. Use **Map surface** to show the upper or lower terrain, elevation, and collision overlays. New nodes use the displayed level where both are present. Select an existing node and use **Node surface** to change its level.
 
 The dense grid still provides the usual single-surface cells. Sparse `surfaceLayers.cells` entries use flattened cell offsets and store floors in ascending elevation order. Each floor stores elevation in decimeters, two slope components per thousand, a material index, clearance in centimeters, and water depth in centimeters. Zero clearance represents a solid obstruction at the foot of the probe. A null clearance means the upward probe was clear through 12 m. The collision overlay uses the standard 2.45 m clearance probe threshold. Routing uses the vehicle's SDK height where available and uses 2.45 m otherwise.
 

@@ -5,6 +5,8 @@ const AutoPath = (() => {
   const collisionMath = typeof module === "undefined" ? Collision : require("./collision.js");
   const layeredTerrain = typeof module === "undefined" ? LayeredTerrain : require("./layered-terrain.js");
   const directions = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]];
+  const searchLimit = 200000;
+  const limitReached = { limit: true };
 
   class MinQueue {
     entries = [];
@@ -40,7 +42,7 @@ const AutoPath = (() => {
     }
   }
 
-  function findLayered(start, end, terrain, width, height, options) {
+  function* findLayered(start, end, terrain, width, height, options) {
     const { collision, tracked, speedKmh, waterSpeedKmh, profile } = options;
     const graph = layeredTerrain.create(terrain, collision, width, height, options);
     const from = graph.at(start);
@@ -51,13 +53,7 @@ const AutoPath = (() => {
     if (from === to || graph.segment(start, graph.center(from)) !== "clear" ||
         graph.segment(graph.center(to), end) !== "clear") return fallback;
     const { columns, rows } = collision.grid;
-    const size = columns * rows;
-    const costs = new Float64Array(size);
-    const previous = new Int32Array(size);
-    const upperCosts = new Map();
-    const upperPrevious = new Map();
-    const costAt = (id) => id < size ? costs[id] : upperCosts.get(id);
-    const predecessor = (id) => id < size ? previous[id] : upperPrevious.get(id);
+    const reached = new Map([[from, { time: 0, previous: null }]]);
     const dxMeters = width / columns;
     const dyMeters = height / rows;
     const goalX = graph.columnOf(to);
@@ -75,12 +71,14 @@ const AutoPath = (() => {
         terrainMath.wadingSpeedLimitKmh(floor.depth, profile)) / 3.6;
     }
 
+    let visited = 0;
     while (queue.entries.length) {
+      if (++visited % 128 === 0) yield;
       const { id, time } = queue.pop();
-      if (id !== from && time !== costAt(id)) continue;
+      if (time !== reached.get(id).time) continue;
       if (id === to) {
         const chain = [];
-        for (let current = id; current !== from; current = predecessor(current)) chain.push(graph.center(current));
+        for (let current = id; current !== from; current = reached.get(current).previous) chain.push(graph.center(current));
         chain.push(graph.center(from));
         chain.reverse();
         const via = chain.filter((point, index) => {
@@ -108,24 +106,20 @@ const AutoPath = (() => {
         const grade = (floor.water && target.water) || z === null || targetZ === null ? 0 : Math.min(terrainMath.maxGrade,
           Math.max(-terrainMath.maxGrade, (targetZ - z) / (10 * distance)));
         const spent = time + distance * Math.hypot(1, grade) * (1 / speedAt(floor, grade) + 1 / speedAt(target, grade)) / 2;
-        if (costAt(next) && costAt(next) <= spent) continue;
-        if (next < size) {
-          costs[next] = spent;
-          previous[next] = id;
-        } else {
-          upperCosts.set(next, spent);
-          upperPrevious.set(next, id);
-        }
+        const known = reached.get(next);
+        if (known && known.time <= spent) continue;
+        if (!known && reached.size >= searchLimit) return fallback ?? limitReached;
+        reached.set(next, { time: spent, previous: id });
         queue.push({ id: next, time: spent, cost: spent + heuristic(x + sx, y + sy) });
       }
     }
     return fallback;
   }
 
-  function find(start, end, terrain, width, height, options) {
+  function* search(start, end, terrain, width, height, options) {
     const { tracked, speedKmh, waterSpeedKmh, collision, profile, vehicleWidth } = options;
     if (!(width > 0 && height > 0 && speedKmh > 0) || !terrain) return null;
-    if (collision?.surfaceLayers) return findLayered(start, end, terrain, width, height, options);
+    if (collision?.surfaceLayers) return yield* findLayered(start, end, terrain, width, height, options);
     const searchGrid = collision?.grid ?? terrain.grid;
     const { columns, rows } = searchGrid;
     const waterSpeed = waterSpeedKmh > 0 ? waterSpeedKmh / 3.6 : 0;
@@ -262,7 +256,9 @@ const AutoPath = (() => {
     const queue = new MinQueue();
     queue.push({ id: startId, cost: lowerBound(startX, startY) });
 
+    let examined = 0;
     while (queue.entries.length) {
+      if (++examined % 128 === 0) yield;
       const { id } = queue.pop();
       if (visited[id]) continue;
       if (id === endId) {
@@ -310,7 +306,30 @@ const AutoPath = (() => {
       .filter((point) => (point.x !== start.x || point.y !== start.y) && (point.x !== end.x || point.y !== end.y));
   }
 
-  return { find };
+  function find(start, end, terrain, width, height, options) {
+    const iterator = search(start, end, terrain, width, height, options);
+    let result = iterator.next();
+    while (!result.done) result = iterator.next();
+    return result.value === limitReached ? null : result.value;
+  }
+
+  async function findAsync(start, end, terrain, width, height, options) {
+    const iterator = search(start, end, terrain, width, height, options);
+    while (!options.signal?.aborted) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (options.signal?.aborted) break;
+      const deadline = performance.now() + 12;
+      for (let batch = 0; batch < 16; batch++) {
+        const result = iterator.next();
+        if (result.done) return result.value;
+        if (performance.now() >= deadline) break;
+      }
+    }
+    iterator.return();
+    return null;
+  }
+
+  return { find, findAsync };
 })();
 
 if (typeof module !== "undefined") module.exports = AutoPath;

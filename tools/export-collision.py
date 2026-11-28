@@ -33,7 +33,8 @@ WADING_OUTPUT = ROOT / "wading-water-data.js"
 WADING_ASSIGNMENT = "window.squadWadingWaterData = "
 # Harju's bridge and both approaches, in meters from the minimap's upper left.
 DETAIL_BOUNDS_METERS = {"Harju": (2392, 1528, 2540, 1652)}
-LAYER_BOUNDS_METERS = {"Harju": DETAIL_BOUNDS_METERS["Harju"], "Al Basrah": (2308, 945, 2470, 1983)}
+# Harju's two bridges and their approaches.
+LAYER_BOUNDS_METERS = {"Harju": (2392, 1450, 2830, 1652), "Al Basrah": (2308, 945, 2470, 1983)}
 
 
 def is_support(component, actor, cache):
