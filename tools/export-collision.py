@@ -57,7 +57,8 @@ def find_support(world, x, y, cache, ignored_actors=()):
     ignored = list(ignored_actors)
     start = unreal.Vector(x, y, 250000)
     end = unreal.Vector(x, y, -250000)
-    while True:
+    below_spline = False
+    while start.z > end.z:
         hit = TRACE.line_trace_single_by_profile(world, start, end, PROFILE, True, ignored, DEBUG, False)
         if hit is None:
             return None
@@ -66,8 +67,16 @@ def find_support(world, x, y, cache, ignored_actors=()):
             return None
         landscape, roadway = is_support(component, actor, cache)
         if landscape or (roadway and normal.z >= 0.7):
-            return impact.z, normal, actor if landscape else None
-        ignored.append(actor)
+            # Keep overhead meshes on the same actor visible to the clearance probe.
+            return impact.z, normal, actor if landscape and not below_spline else None
+        if isinstance(component, unreal.SplineMeshComponent) and isinstance(actor, unreal.LandscapeProxy):
+            # Resume below the hit so that the trace can still see ground owned by this actor.
+            step = 25 if impact.z >= start.z - 1 else 1
+            start = unreal.Vector(x, y, min(start.z, impact.z) - step)
+            below_spline = True
+        else:
+            ignored.append(actor)
+    return None
 
 
 def check_cell(world, x, y, dx, dy, cache, ignored_actors=()):
