@@ -137,6 +137,23 @@ def write_grid(path, metadata, cells):
         temporary.unlink(missing_ok=True)
 
 
+def load_landscape_fallback(path, metadata):
+    if not path.is_file():
+        return None
+    fallback = json.loads(path.read_text(encoding="utf-8"))
+    if any(fallback[key] != metadata[key] for key in ("sdkVersion", "sourceWorld")):
+        return None
+    grid = metadata["grid"]
+    source_grid = fallback["grid"]
+    for key in ("topLeftWorldCm", "rightWorldDirection", "downWorldDirection"):
+        if source_grid[key] != grid[key]:
+            return None
+    for count, spacing in (("columns", "columnSpacingMeters"), ("rows", "rowSpacingMeters")):
+        if not math.isclose(source_grid[count] * source_grid[spacing], grid[count] * grid[spacing]):
+            return None
+    return fallback
+
+
 def export_map(entry, spacing_m, names, version):
     name = entry["name"]
     layer_path = entry.get("sourceLayer")
@@ -184,11 +201,21 @@ def export_map(entry, spacing_m, names, version):
         "surfaces": surfaces,
     }
     output = ROOT / "maps" / name / "terrain.js"
+    fallback = load_landscape_fallback(output.with_name("terrain-surface-fallback.json"), metadata)
+    recovered_surface_indices = {}
+    if fallback:
+        fallback_grid = fallback["grid"]
+        # Map sample centers to the corresponding cells in the reference grid.
+        fallback_columns = [(2 * col + 1) * fallback_grid["columns"] // (2 * cols_count)
+                            for col in range(cols_count)]
     with TemporaryFile(dir=output.parent) as packed:
         with gzip.GzipFile(filename="", fileobj=packed, mode="wb", compresslevel=3, mtime=0) as encoded:
             cells = bytearray(cols_count * CELL.size)
             for row in range(rows_count):
                 y = y_min + (row + 0.5) * dy * 100
+                fallback_row = None
+                if fallback:
+                    fallback_row = fallback["rows"][(2 * row + 1) * fallback_grid["rows"] // (2 * rows_count)]
                 for col in range(cols_count):
                     x = x_min + (col + 0.5) * dx * 100
                     hit = trace_surface(world, x, y)
@@ -199,6 +226,14 @@ def export_map(entry, spacing_m, names, version):
                         grade_right = round(-1000 * normal.x / normal.z) if normal.z > 0.01 else MISSING_GRADE
                         grade_down = round(-1000 * normal.y / normal.z) if normal.z > 0.01 else MISSING_GRADE
                         surface = surface_id(component, material, face_index, names, surfaces, indices, material_cache)
+                        if (fallback_row and surfaces[surface]["source"] == "landscape"
+                                and surfaces[surface]["type"] == "Unknown"):
+                            recovered = int(fallback_row[fallback_columns[col]])
+                            if recovered:
+                                if recovered not in recovered_surface_indices:
+                                    recovered_surface_indices[recovered] = len(surfaces)
+                                    surfaces.append(fallback["surfaces"][recovered - 1])
+                                surface = recovered_surface_indices[recovered]
                         values = (elevation_dm, grade_right, grade_down, surface)
                         sampled += 1
                     CELL.pack_into(cells, col * CELL.size, *values)
@@ -206,6 +241,8 @@ def export_map(entry, spacing_m, names, version):
         if not sampled:
             raise RuntimeError(f"{world_path} returned no blocking terrain samples.")
         metadata["sampleCount"] = sampled
+        if recovered_surface_indices:
+            metadata["surfaceRecovery"] = fallback["surfaceRecovery"]
         write_grid(output, metadata, packed)
     unreal.log(f"Squad terrain: wrote {output}: {sampled}/{rows_count * cols_count} samples, {len(surfaces)} surfaces.")
 
