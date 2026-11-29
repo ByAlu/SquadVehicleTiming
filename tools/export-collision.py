@@ -25,6 +25,7 @@ SURFACE_NAMES = re.compile(
     r"(?:^|[^a-z])(?:road|bridge(?:small|medium|large|long|short)?|asphalt|street|overpass|viaduct)"
     r"\d*(?:v\d+)?(?:[^a-z]|$)", re.I)
 TUNNEL_FLOOR_NAMES = re.compile(r"tunnel.*(?:floor|ground)|(?:floor|ground).*tunnel", re.I)
+ROCK_MESH_NAMES = re.compile(r"rock(?!et)|boulder|cliff|sandstone", re.I)
 DEEP_WATER_CM = 150
 WADING_WATER_CM = 10
 # Tallil's water crossings are shallow enough for ground vehicles.
@@ -85,7 +86,30 @@ def find_support(world, x, y, cache, ignored_actors=()):
     return None
 
 
-def check_cell(world, x, y, dx, dy, cache, ignored_actors=()):
+def vehicle_rock_components():
+    rocks = set()
+    for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
+        for component in actor.get_components_by_class(unreal.StaticMeshComponent):
+            mesh = component.get_editor_property("static_mesh")
+            if (mesh and ROCK_MESH_NAMES.search(mesh.get_name()) and component.is_collision_enabled()
+                    and component.get_collision_response_to_channel(unreal.CollisionChannel.ECC_VEHICLE)
+                    == unreal.CollisionResponseType.ECR_BLOCK):
+                rocks.add(component)
+    return rocks
+
+
+def overlaps_rock(world, x, y, z, rise, dx, dy, ignored, rocks):
+    # The regular sweep starts 45 cm above the support plane. An overlap also sees bodies
+    # that surround the starting box, such as a tall boulder rooted in the ground.
+    lower, upper = z + 5, z + rise + 45
+    center = unreal.Vector(x, y, (lower + upper) / 2)
+    extent = unreal.Vector(dx / 2, dy / 2, (upper - lower) / 2)
+    object_types = [unreal.ObjectTypeQuery.OBJECT_TYPE_QUERY1, unreal.ObjectTypeQuery.OBJECT_TYPE_QUERY2]
+    hits = TRACE.box_overlap_components(world, center, extent, object_types, unreal.StaticMeshComponent, ignored)
+    return any(component in rocks for component in hits or ())
+
+
+def check_cell(world, x, y, dx, dy, cache, ignored_actors=(), rocks=None):
     support = find_support(world, x, y, cache, ignored_actors)
     if support is None:
         return "?", -32768
@@ -100,7 +124,9 @@ def check_cell(world, x, y, dx, dy, cache, ignored_actors=()):
         ignored.append(landscape)
     hit = TRACE.box_trace_single_by_profile(world, center, end, extent, unreal.Rotator(), PROFILE,
                                            False, ignored, DEBUG, False)
-    return ("#" if hit is not None and hit.to_tuple()[0] else "."), round(z / 10)
+    blocked = ((hit is not None and hit.to_tuple()[0])
+               or (rocks and overlaps_rock(world, x, y, z, rise, dx, dy, ignored_actors, rocks)))
+    return ("#" if blocked else "."), round(z / 10)
 
 
 def scan_water(collision, columns, rows, bounds, minimum_depth_cm, include_unsupported, *, record_depth=False):
@@ -198,14 +224,14 @@ def export_water(entry, bounds):
     unreal.log(f"Squad collision: {name} has {sum(deep)} deep water cells and {count} sampled water depths.")
 
 
-def sample_grid(world, x_min, y_min, columns, row_count, dx, dy, cache, ignored_actors):
+def sample_grid(world, x_min, y_min, columns, row_count, dx, dy, cache, ignored_actors, rocks=None):
     rows = []
     heights = array("h")
     for row in range(row_count):
         y = y_min + (row + 0.5) * dy
         cells = []
         for column in range(columns):
-            status, height = check_cell(world, x_min + (column + 0.5) * dx, y, dx, dy, cache, ignored_actors)
+            status, height = check_cell(world, x_min + (column + 0.5) * dx, y, dx, dy, cache, ignored_actors, rocks)
             cells.append(status)
             heights.append(height)
         rows.append("".join(cells))
@@ -275,8 +301,10 @@ def layered_rows(columns, rows, dx, dy, regions):
     return intervals
 
 
-def overhead_clearance(world, x, y, z, normal, dx, dy, ignored):
+def overhead_clearance(world, x, y, z, normal, dx, dy, ignored, rocks=None):
     rise = (abs(normal.x) * dx + abs(normal.y) * dy) / (2 * normal.z)
+    if rocks and overlaps_rock(world, x, y, z, rise, dx, dy, ignored, rocks):
+        return 0
     bottom = z + 45 + rise
     start = unreal.Vector(x, y, bottom + 1)
     end = unreal.Vector(x, y, max(bottom + 1, z + 1201))
@@ -289,7 +317,7 @@ def overhead_clearance(world, x, y, z, normal, dx, dy, ignored):
     return max(0, math.floor(result[4].z - 1 - z)) if not result[1] else 0
 
 
-def export_layers(world, metadata, bounds, region, names):
+def export_layers(world, metadata, bounds, region, names, rocks=None):
     grid = metadata["grid"]
     dx, dy = grid["columnSpacingMeters"] * 100, grid["rowSpacingMeters"] * 100
     x_min, y_min = min(bounds.min.x, bounds.max.x), min(bounds.min.y, bounds.max.y)
@@ -341,7 +369,7 @@ def export_layers(world, metadata, bounds, region, names):
             floors = stacked_supports(world, x, y, support_cache, ignored)
             if not floors:
                 continue
-            clearances = [overhead_clearance(world, x, y, floor[0].z, floor[1], dx, dy, ignored) for floor in floors]
+            clearances = [overhead_clearance(world, x, y, floor[0].z, floor[1], dx, dy, ignored, rocks) for floor in floors]
             if len(floors) == 1 and clearances[0] is None:
                 continue
             water_height = -math.inf
@@ -416,6 +444,9 @@ def export_map(entry, spacing, collider_objects=False, water=False, layers=False
                                       ROOT / "maps" / entry["name"] / "colliders.ndjson.gz")
         return
     output = ROOT / "maps" / entry["name"] / "collision.js"
+    rocks = vehicle_rock_components() if entry["name"] == "Anvil" else None
+    if rocks:
+        unreal.log(f"Squad collision: Anvil checks {len(rocks)} vehicle-blocking rock components for ground overlaps.")
     if layers:
         source = output.read_text(encoding="utf-8")
         metadata = json.loads(source.split("document.currentScript.collisionData = ", 1)[1].strip().removesuffix(";"))
@@ -428,7 +459,7 @@ def export_map(entry, spacing, collider_objects=False, water=False, layers=False
         project = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir()))
         layer_data = export_layers(world, metadata or {"map": entry["name"], "grid": {
             "columns": columns, "rows": row_count, "columnSpacingMeters": dx / 100, "rowSpacingMeters": dy / 100}},
-            bounds, layer_bounds, TERRAIN["surface_names"](project))
+            bounds, layer_bounds, TERRAIN["surface_names"](project), rocks)
         if layers:
             metadata["surfaceLayers"] = layer_data
             write_collision(output, metadata)
@@ -438,7 +469,7 @@ def export_map(entry, spacing, collider_objects=False, water=False, layers=False
     cache = {}
     ignored_actors = layer_zone_actors()
     unreal.log(f"Squad collision: {entry['name']} ignores {len(ignored_actors)} layer-specific staging and protection actors.")
-    samples = sample_grid(world, x_min, y_min, columns, row_count, dx, dy, cache, ignored_actors)
+    samples = sample_grid(world, x_min, y_min, columns, row_count, dx, dy, cache, ignored_actors, rocks)
     rows = samples["rows"]
     blocked = sum(row.count("#") for row in rows)
     unknown = sum(row.count("?") for row in rows)

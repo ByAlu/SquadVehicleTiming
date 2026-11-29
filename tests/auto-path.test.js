@@ -275,6 +275,34 @@ function loadMapCollision(t, name) {
   return Collision.load({ name }, script.window.squadWaterData[name], script.window.squadWadingWaterData[name]);
 }
 
+test("Anvil blocks low cliff rocks and boulders that overlap the vehicle footprint", async (t) => {
+  const name = "Anvil";
+  const collision = await loadMapCollision(t, name);
+  const terrain = await Terrain.load({ name });
+  const { columns, rows, columnSpacingMeters, rowSpacingMeters } = collision.grid;
+  const width = columns * columnSpacingMeters;
+  const height = rows * rowSpacingMeters;
+  const graph = LayeredTerrain.create(terrain, collision, width, height);
+  const center = (column, row) => ({ x: (column + 0.5) / columns, y: (row + 0.5) / rows });
+
+  for (const [column, row] of [[529, 28], [528, 29], [700, 641], [2334, 647]]) {
+    const point = center(column, row);
+    assert.equal(Collision.overlayLabelAt(point.x, point.y, collision), "Solid obstacle", `${column}, ${row}`);
+    assert.equal(graph.status(graph.at(point)), "blocked", `${column}, ${row}`);
+  }
+  const clear = center(2323, 649);
+  assert.equal(Collision.overlayLabelAt(clear.x, clear.y, collision), "Clear ground");
+  assert.equal(graph.status(graph.at(clear)), "clear");
+
+  const stacked = center(273, 668);
+  const floors = collision.surfaceLayers.cells[668 * columns + 273];
+  for (const [layer, label, status] of [[0, "Solid obstacle", "blocked"], [1, "Clear ground", "clear"]]) {
+    const overlay = { at: () => floors[layer] };
+    assert.equal(Collision.overlayLabelAt(stacked.x, stacked.y, collision, collision.water, overlay), label);
+    assert.equal(graph.status(graph.at({ ...stacked, layer })), status);
+  }
+});
+
 test("Yehorivka marks the verified barns, house, and walls as obstacles", async (t) => {
   const collision = await loadMapCollision(t, "Yehorivka");
   const center = (column, row) => ({ x: (column + 0.5) / 6351, y: (row + 0.5) / 6350 });
