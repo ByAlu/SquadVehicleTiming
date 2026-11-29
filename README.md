@@ -67,7 +67,7 @@ All 25 maps with a calibrated SDK gameplay layer include a collision grid sample
 
 The exporter loads gameplay geometry and traces the SDK's `Vehicle` collision profile. A downward trace finds landscape or a road or bridge surface. A box probe above that surface records blockers inside each grid cell, including small walls that a terrain sample can miss. Both traces ignore layer-specific team staging and main-base protection actors. Physical obstacles inside those zones still count. Rows in `maps/<map>/collision.js` use `#` for a blocker, `.` for no hit, and `?` when no support surface could be identified. The grid also stores the support elevation in decimeters for slope-aware routing and timing.
 
-The planner highlights blocked ground links and withholds ground-vehicle ETAs for paths through them. Auto-routing avoids detected blockers. Missing collision data and unsampled cells are reported separately. This is a static grid with one support height per cell. Clearance can differ for individual vehicles, underpasses, and objects that appear during a match.
+The planner highlights blocked ground links and withholds ground-vehicle ETAs for paths through them. Auto-routing avoids detected blockers. Missing collision data and unsampled cells are reported separately. The static grid stores one support height per cell alongside optional stacked-surface records. Objects that appear during a match can change clearance.
 
 Route validation and auto-routing approximate the vehicle footprint as a circle whose diameter is the SDK-configured width. The planner checks that footprint against solid obstacles along the route. It uses the selected configuration's width when available and the widest known configuration otherwise. Vehicles with no width data use the centerline.
 
@@ -75,13 +75,13 @@ When Harju is exported at coarser spacing, the exporter includes a 1 m detail gr
 
 ### Stacked driving surfaces
 
-The 1 m collision bundles for both Harju bridge crossings and Al Basrah's pipeline area include SDK samples on multiple levels where the exporter finds separate floors. Use **Map surface** to show the upper or lower terrain, elevation, and collision overlays. New nodes use the displayed level where both are present. Select an existing node and use **Node surface** to change its level.
+At 1 m spacing, the collision exporter searches each calibrated map for stacked driving surfaces in the bounds of recognized road, bridge, and tunnel-floor components. It also scans both Harju bridge crossings and Al Basrah's pipeline area. Use **Map surface** to show the upper or lower terrain, elevation, and collision overlays where the exporter finds separate floors. New nodes use the displayed level where both are present. Select an existing node and use **Node surface** to change its level.
 
 The dense grid still provides the usual single-surface cells. Sparse `surfaceLayers.cells` entries use flattened cell offsets and store floors in ascending elevation order. Each floor stores elevation in decimeters, two slope components per thousand, a material index, clearance in centimeters, and water depth in centimeters. Zero clearance represents a solid obstruction at the foot of the probe. A null clearance means the upward probe was clear through 12 m. The collision overlay uses the standard 2.45 m clearance probe threshold. Routing uses the vehicle's SDK height where available and uses 2.45 m otherwise.
 
 Routing matches geometrically continuous surfaces in adjacent cells. Stacked floors in the same cell have separate route states. Vehicles can change floors by following a continuous approach such as a ramp. Water and clearance checks apply to the floor on the route.
 
-Refresh the default layered regions with the SDK. To export a different region, supply its left, top, right, and bottom offsets in meters from the minimap's upper left. The layer export updates the existing 1 m collision bundle. It detects landscape, recognized roads and bridges, and meshes named for tunnel floors or ground.
+Use `-Layers` to refresh the stacked-surface records in an existing 1 m collision bundle. To limit that refresh to a specific region, supply its left, top, right, and bottom offsets in meters from the minimap's upper left. The refresh replaces the bundle's stacked-surface records.
 
 ```powershell
 .\tools\export-collision.ps1 -Map Harju -Layers

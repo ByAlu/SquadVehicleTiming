@@ -21,7 +21,9 @@ COLLIDERS = runpy.run_path(str(Path(__file__).with_name("export-collider-objects
 PROFILE = "Vehicle"
 TRACE = unreal.SystemLibrary
 DEBUG = unreal.DrawDebugTrace.NONE
-SURFACE_NAMES = re.compile(r"(?:^|[^a-z])(road|bridge|asphalt|street)\d*(?:[^a-z]|$)", re.I)
+SURFACE_NAMES = re.compile(
+    r"(?:^|[^a-z])(?:road|bridge(?:small|medium|large|long|short)?|asphalt|street|overpass|viaduct)"
+    r"\d*(?:v\d+)?(?:[^a-z]|$)", re.I)
 TUNNEL_FLOOR_NAMES = re.compile(r"tunnel.*(?:floor|ground)|(?:floor|ground).*tunnel", re.I)
 DEEP_WATER_CM = 150
 WADING_WATER_CM = 10
@@ -37,7 +39,7 @@ DETAIL_BOUNDS_METERS = {"Harju": (2392, 1528, 2540, 1652)}
 LAYER_BOUNDS_METERS = {"Harju": (2392, 1450, 2830, 1652), "Al Basrah": (2308, 945, 2470, 1983)}
 
 
-def is_support(component, actor, cache):
+def is_support(component, actor, cache, *, tunnel_floors=False):
     if component not in cache:
         kind = component.get_class().get_name()
         label = actor.get_actor_label() if actor else ""
@@ -45,7 +47,8 @@ def is_support(component, actor, cache):
         mesh_name = mesh.get_name() if mesh else ""
         # Harju's drivable track splines belong to the same actor as the landscape heightfield.
         track_spline = mesh_name == "Tracks_x3" and isinstance(component, unreal.SplineMeshComponent)
-        roadway = track_spline or bool(SURFACE_NAMES.search(f"{label} {mesh_name}"))
+        name = f"{label} {mesh_name}"
+        roadway = track_spline or bool(SURFACE_NAMES.search(name) or (tunnel_floors and TUNNEL_FLOOR_NAMES.search(name)))
         cache[component] = (kind.startswith("Landscape"), roadway)
     return cache[component]
 
@@ -242,12 +245,7 @@ def stacked_supports(world, x, y, cache, ignored):
         blocking, _, _, _, _, impact, _, normal, material, actor, component, _, _, _, _, face, *_ = hit.to_tuple()
         if not blocking or actor is None or component is None:
             break
-        if component not in cache:
-            landscape, roadway = is_support(component, actor, cache)
-            mesh = TERRAIN["SDK"]["property_value"](component, "static_mesh")
-            cache[component] = (landscape, roadway or bool(TUNNEL_FLOOR_NAMES.search(
-                f"{actor.get_actor_label()} {mesh.get_name() if mesh else ''}")))
-        landscape, roadway = cache[component]
+        landscape, roadway = is_support(component, actor, cache, tunnel_floors=True)
         if (landscape or roadway) and normal.z >= 0.7:
             # Adjacent triangles and overlapping road meshes can describe the same floor.
             if not supports or supports[-1][0].z - impact.z >= 110:
@@ -255,6 +253,26 @@ def stacked_supports(world, x, y, cache, ignored):
         step = 25 if impact.z >= start.z - 1 else 1
         start = unreal.Vector(x, y, min(start.z, impact.z) - step)
     return supports
+
+
+def layered_rows(columns, rows, dx, dy, regions):
+    intervals = {}
+    for x0, y0, x1, y1 in regions:
+        left, right = max(0, math.floor(x0 / dx)), min(columns, math.ceil(x1 / dx))
+        top, bottom = max(0, math.floor(y0 / dy)), min(rows, math.ceil(y1 / dy))
+        if left >= right or top >= bottom:
+            continue
+        for row in range(top, bottom):
+            intervals.setdefault(row, []).append((left, right))
+    for row, spans in intervals.items():
+        merged = []
+        for left, right in sorted(spans):
+            if merged and left <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(right, merged[-1][1]))
+            else:
+                merged.append((left, right))
+        intervals[row] = merged
+    return intervals
 
 
 def overhead_clearance(world, x, y, z, normal, dx, dy, ignored):
@@ -275,29 +293,50 @@ def export_layers(world, metadata, bounds, region, names):
     grid = metadata["grid"]
     dx, dy = grid["columnSpacingMeters"] * 100, grid["rowSpacingMeters"] * 100
     x_min, y_min = min(bounds.min.x, bounds.max.x), min(bounds.min.y, bounds.max.y)
-    x0, y0, x1, y1 = region
-    left, right = max(0, math.floor(x0 * 100 / dx)), min(grid["columns"], math.ceil(x1 * 100 / dx))
-    top, bottom = max(0, math.floor(y0 * 100 / dy)), min(grid["rows"], math.ceil(y1 * 100 / dy))
-    if left >= right or top >= bottom:
-        raise ValueError("Layer bounds do not overlap the collision grid.")
     ignored = layer_zone_actors()
+    ignored_set = set(ignored)
     support_cache, indices, material_cache = {}, {}, {}
+    water = []
+    regions = []
+    configured = region or LAYER_BOUNDS_METERS.get(metadata["map"])
+    if configured:
+        regions.append(tuple(offset * 100 for offset in configured))
+    for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
+        if actor in ignored_set:
+            continue
+        for component in actor.get_components_by_class(unreal.PrimitiveComponent):
+            if not component.is_collision_enabled():
+                continue
+            if component.get_collision_object_type() == unreal.CollisionChannel.ECC_WATER:
+                center, extent, _ = TRACE.get_component_bounds(component)
+                water.append((component, center, extent))
+            elif not region:
+                landscape, roadway = is_support(component, actor, support_cache, tunnel_floors=True)
+                if not landscape and roadway:
+                    center, extent, _ = TRACE.get_component_bounds(component)
+                    # Include cells adjacent to the mesh for clearance at the edges of a crossing.
+                    padding = 200
+                    regions.append((center.x - extent.x - x_min - padding, center.y - extent.y - y_min - padding,
+                                    center.x + extent.x - x_min + padding, center.y + extent.y - y_min + padding))
+    candidate_rows = layered_rows(grid["columns"], grid["rows"], dx, dy, regions)
+    if region and not candidate_rows:
+        raise ValueError("Layer bounds do not overlap the collision grid.")
+    count = sum(right - left for spans in candidate_rows.values() for left, right in spans)
+    unreal.log(f"Squad collision: {metadata['map']} has {count} candidate cells for stacked surfaces.")
+    if not candidate_rows:
+        return None
+    left = min(spans[0][0] for spans in candidate_rows.values())
+    right = max(spans[-1][1] for spans in candidate_rows.values())
+    top, bottom = min(candidate_rows), max(candidate_rows) + 1
     paint_grids = {}
     paint_grid = {"columns": right - left, "rows": bottom - top,
                   "columnSpacingMeters": dx / 100, "rowSpacingMeters": dy / 100,
                   "topLeftWorldCm": [x_min + left * dx, y_min + top * dy]}
     surfaces = []
     cells = {}
-    water = []
-    for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
-        for component in actor.get_components_by_class(unreal.PrimitiveComponent):
-            if (component.get_collision_object_type() == unreal.CollisionChannel.ECC_WATER
-                    and component.is_collision_enabled()):
-                center, extent, _ = TRACE.get_component_bounds(component)
-                water.append((component, center, extent))
-    for row in range(top, bottom):
+    for row, spans in sorted(candidate_rows.items()):
         y = y_min + (row + 0.5) * dy
-        for column in range(left, right):
+        for column in (index for start, end in spans for index in range(start, end)):
             x = x_min + (column + 0.5) * dx
             floors = stacked_supports(world, x, y, support_cache, ignored)
             if not floors:
@@ -332,7 +371,7 @@ def export_layers(world, metadata, bounds, region, names):
             cells[row * grid["columns"] + column] = levels[::-1]
     unreal.log(f"Squad collision: sampled {len(cells)} layered cells in {metadata['map']}, "
                f"{sum(len(levels) > 1 for levels in cells.values())} with separate floors.")
-    return {"surfaces": surfaces, "cells": cells}
+    return {"surfaces": surfaces, "cells": cells} if cells else None
 
 
 def write_collision(output, metadata):
@@ -377,20 +416,19 @@ def export_map(entry, spacing, collider_objects=False, water=False, layers=False
                                       ROOT / "maps" / entry["name"] / "colliders.ndjson.gz")
         return
     output = ROOT / "maps" / entry["name"] / "collision.js"
-    region = layer_bounds or LAYER_BOUNDS_METERS.get(entry["name"])
     if layers:
         source = output.read_text(encoding="utf-8")
         metadata = json.loads(source.split("document.currentScript.collisionData = ", 1)[1].strip().removesuffix(";"))
         grid = metadata["grid"]
-        if not region or max(grid["columnSpacingMeters"], grid["rowSpacingMeters"]) > 1:
-            raise ValueError("Layer export needs bounds and an existing 1 m collision grid.")
+        if max(grid["columnSpacingMeters"], grid["rowSpacingMeters"]) > 1:
+            raise ValueError("Layer export needs an existing 1 m collision grid.")
     else:
         metadata = None
-    if region and (layers or max(dx, dy) <= 100):
+    if layers or max(dx, dy) <= 100:
         project = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir()))
         layer_data = export_layers(world, metadata or {"map": entry["name"], "grid": {
             "columns": columns, "rows": row_count, "columnSpacingMeters": dx / 100, "rowSpacingMeters": dy / 100}},
-            bounds, region, TERRAIN["surface_names"](project))
+            bounds, layer_bounds, TERRAIN["surface_names"](project))
         if layers:
             metadata["surfaceLayers"] = layer_data
             write_collision(output, metadata)
