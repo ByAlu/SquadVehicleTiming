@@ -39,6 +39,10 @@ WADING_ASSIGNMENT = "window.squadWadingWaterData = "
 DETAIL_BOUNDS_METERS = {"Harju": (2392, 1528, 2540, 1652)}
 # Harju's two bridges and their approaches.
 LAYER_BOUNDS_METERS = {"Harju": (2392, 1450, 2830, 1652), "Al Basrah": (2308, 945, 2470, 1983)}
+# The open side of Belaya's rail bridge runs diagonally between these minimap stations.
+BELAYA_RAIL_ROWS = (1516, 1578)
+BELAYA_RAIL_DIAGONALS = (2814, 2820)
+BELAYA_RAIL_Z_CM = -30280
 
 
 def is_support(component, actor, cache, *, tunnel_floors=False):
@@ -353,7 +357,84 @@ def overhead_clearance(world, x, y, z, normal, dx, dy, ignored, rocks=None):
     return max(0, math.floor(result[4].z - 1 - z)) if not result[1] else 0
 
 
-def export_layers(world, metadata, bounds, region, names, rocks=None, river=()):
+def belaya_rail_deck(world, grid, bounds, region, ignored):
+    if grid["columnSpacingMeters"] != 1 or grid["rowSpacingMeters"] != 1:
+        return None
+    x_min, y_min = min(bounds.min.x, bounds.max.x), min(bounds.min.y, bounds.max.y)
+    top, bottom = BELAYA_RAIL_ROWS
+    min_diagonal, max_diagonal = BELAYA_RAIL_DIAGONALS
+    z = BELAYA_RAIL_Z_CM
+    rotation = unreal.Rotator(roll=0, pitch=0, yaw=-45)
+
+    def point(x, y, height):
+        return unreal.Vector(x_min + x * 100, y_min + y * 100, height)
+
+    def hit(start, end, extent):
+        result = TRACE.box_trace_single_by_profile(world, start, end, extent, rotation, PROFILE,
+                                                   False, ignored, DEBUG, False)
+        return values if result is not None and (values := result.to_tuple())[0] else None
+
+    # Check the whole lane, with the same 45 cm step allowance as a standard cell.
+    # The outside corners of the 1 m cells are one diagonal unit past their centers.
+    half_width = (max_diagonal - min_diagonal + 2) * 50 / math.sqrt(2)
+    center_diagonal = (max_diagonal + min_diagonal) / 2
+    for clearance in (400, 245):
+        middle = z + (45 + clearance) / 2
+        if hit(point(center_diagonal - bottom, bottom, middle), point(center_diagonal - top, top, middle),
+               unreal.Vector(135, half_width, (clearance - 45) / 2)) is None:
+            break
+    else:
+        unreal.log_warning("Squad collision: the open Belaya rail bridge lane did not pass its clearance sweep.")
+        return None
+
+    # A short downward box can contact the deck across the gaps between ties.
+    cells = set()
+    support_cache = {}
+    for row in range(top, min(bottom, grid["rows"])):
+        for diagonal in range(min_diagonal, max_diagonal + 1):
+            column = diagonal - row - 1
+            if not 0 <= column < grid["columns"]:
+                continue
+            if region and not (region[0] <= column + 0.5 < region[2] and region[1] <= row + 0.5 < region[3]):
+                continue
+            support = hit(point(column + 0.5, row + 0.5, z + 45), point(column + 0.5, row + 0.5, z - 46),
+                          unreal.Vector(95, 105, 1))
+            if support is not None and support[10] is not None and any(is_support(support[10], support[9], support_cache)):
+                cells.add(row * grid["columns"] + column)
+    if not cells:
+        return None
+    anchor = stacked_supports(world, x_min + 127850, y_min + 154050, {}, ignored)
+    deck = next((floor for floor in anchor if abs(floor[0].z - z) < 30), None)
+    if deck is None:
+        return None
+    unreal.log(f"Squad collision: verified {len(cells)} cells on Belaya's open rail bridge lane.")
+    return cells, z, clearance, deck
+
+
+def apply_rail_deck_to_grid(metadata, rail_deck):
+    if rail_deck is None:
+        return
+    cells, z, _, _ = rail_deck
+    columns = metadata["grid"]["columns"]
+    heights = array("h")
+    heights.frombytes(b64decode(metadata["elevationDmInt16Le"]))
+    if sys.byteorder != "little":
+        heights.byteswap()
+    rows = {}
+    for index in cells:
+        row, column = divmod(index, columns)
+        if row not in rows:
+            rows[row] = list(metadata["rows"][row])
+        rows[row][column] = "."
+        heights[index] = round(z / 10)
+    for row, values in rows.items():
+        metadata["rows"][row] = "".join(values)
+    if sys.byteorder != "little":
+        heights.byteswap()
+    metadata["elevationDmInt16Le"] = b64encode(heights.tobytes()).decode("ascii")
+
+
+def export_layers(world, metadata, bounds, region, names, rocks=None, river=(), rail_deck=None):
     grid = metadata["grid"]
     dx, dy = grid["columnSpacingMeters"] * 100, grid["rowSpacingMeters"] * 100
     x_min, y_min = min(bounds.min.x, bounds.max.x), min(bounds.min.y, bounds.max.y)
@@ -365,6 +446,10 @@ def export_layers(world, metadata, bounds, region, names, rocks=None, river=()):
     configured = region or LAYER_BOUNDS_METERS.get(metadata["map"])
     if configured:
         regions.append(tuple(offset * 100 for offset in configured))
+    if rail_deck and not region:
+        top, bottom = BELAYA_RAIL_ROWS
+        left, right = BELAYA_RAIL_DIAGONALS
+        regions.append(((left - bottom) * 100, top * 100, (right - top) * 100, bottom * 100))
     for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
         if actor in ignored_set:
             continue
@@ -403,11 +488,22 @@ def export_layers(world, metadata, bounds, region, names, rocks=None, river=()):
         y = y_min + (row + 0.5) * dy
         for column in (index for start, end in spans for index in range(start, end)):
             x = x_min + (column + 0.5) * dx
+            index = row * grid["columns"] + column
             floors = stacked_supports(world, x, y, support_cache, ignored)
+            rail = rail_deck and index in rail_deck[0]
+            if rail:
+                _, z, verified_clearance, (_, _, component, material, face) = rail_deck
+                # Keep the separately sampled ground and other floors under the deck.
+                upper = (unreal.Vector(x, y, z), unreal.Vector(0, 0, 1), component, material, face)
+                floors = [upper] + [floor for floor in floors if floor[0].z <= z - 110]
             if not floors:
                 continue
-            clearances = [overhead_clearance(world, x, y, floor[0].z, floor[1], dx, dy, ignored, rocks) for floor in floors]
-            if len(floors) == 1 and clearances[0] is None:
+            sampled_floors = floors[1:] if rail else floors
+            clearances = [overhead_clearance(world, x, y, floor[0].z, floor[1], dx, dy, ignored, rocks)
+                          for floor in sampled_floors]
+            if rail:
+                clearances.insert(0, verified_clearance)
+            elif len(floors) == 1 and clearances[0] is None:
                 # The base scan cannot replace an exposed tunnel floor at the portal.
                 component = floors[0][2]
                 if any(is_support(component, component.get_owner(), base_support_cache)):
@@ -433,7 +529,7 @@ def export_layers(world, metadata, bounds, region, names, rocks=None, river=()):
                 depth = round(water_height - impact.z) if water_height - impact.z >= WADING_WATER_CM else 0
                 levels.append([round(impact.z / 10), round(-1000 * normal.x / normal.z),
                                round(-1000 * normal.y / normal.z), surface, clearance, depth])
-            cells[row * grid["columns"] + column] = levels[::-1]
+            cells[index] = levels[::-1]
     unreal.log(f"Squad collision: sampled {len(cells)} layered cells in {metadata['map']}, "
                f"{sum(len(levels) > 1 for levels in cells.values())} with separate floors.")
     return {"surfaces": surfaces, "cells": cells} if cells else None
@@ -499,29 +595,32 @@ def export_solid_collision(entry, world, bounds, columns, row_count, dx, dy, lay
             raise ValueError("Layer export needs an existing 1 m collision grid.")
     else:
         metadata = None
+    grid = metadata["grid"] if metadata else {
+        "columns": columns, "rows": row_count, "columnSpacingMeters": dx / 100, "rowSpacingMeters": dy / 100}
+    ignored_actors = layer_zone_actors()
+    rail_deck = belaya_rail_deck(world, grid, bounds, layer_bounds, ignored_actors) if entry["name"] == "Belaya Pass" else None
     if layers or max(dx, dy) <= 100:
         project = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir()))
-        layer_data = export_layers(world, metadata or {"map": entry["name"], "grid": {
-            "columns": columns, "rows": row_count, "columnSpacingMeters": dx / 100, "rowSpacingMeters": dy / 100}},
-            bounds, layer_bounds, TERRAIN["surface_names"](project), rocks, river)
+        layer_data = export_layers(world, metadata or {"map": entry["name"], "grid": grid},
+                                   bounds, layer_bounds, TERRAIN["surface_names"](project), rocks, river, rail_deck)
         if layers:
             metadata["surfaceLayers"] = layer_data
+            apply_rail_deck_to_grid(metadata, rail_deck)
             write_collision(output, metadata)
             return
     else:
         layer_data = None
     cache = {}
-    ignored_actors = layer_zone_actors()
     unreal.log(f"Squad collision: {entry['name']} ignores {len(ignored_actors)} layer-specific staging and protection actors.")
     samples = sample_grid(world, x_min, y_min, columns, row_count, dx, dy, cache, ignored_actors, rocks)
+    metadata = {"schemaVersion": 1, "map": entry["name"], "sourceWorld": world_path, "profile": PROFILE,
+                "grid": grid, **samples}
+    apply_rail_deck_to_grid(metadata, rail_deck)
     rows = samples["rows"]
     blocked = sum(row.count("#") for row in rows)
     unknown = sum(row.count("?") for row in rows)
     if unknown == columns * row_count:
         raise RuntimeError(f"No support surfaces were found in {world_path}.")
-    metadata = {"schemaVersion": 1, "map": entry["name"], "sourceWorld": world_path, "profile": PROFILE,
-                "grid": {"columns": columns, "rows": row_count, "columnSpacingMeters": dx / 100,
-                         "rowSpacingMeters": dy / 100}, **samples}
     if entry["name"] in DETAIL_BOUNDS_METERS and max(dx, dy) > 100:
         metadata["detail"] = export_detail(world, metadata, x_min, y_min, dx, dy, cache, ignored_actors)
     if layer_data:

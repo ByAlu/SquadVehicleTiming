@@ -333,20 +333,25 @@ test("Belaya samples the rail bridge deck and connects the southwest tunnel entr
     assert.equal(label(center(1595, 1470)), "Solid obstacle");
   });
 
-  await t.test("a narrow route crosses the deck above the blocked bridge structure", () => {
+  await t.test("a 2.62 m vehicle crosses the open rail bridge lane", () => {
     const [ground, deck] = graph.levels(center(1275, 1527));
     assert.ok(ground?.blocked);
     assert.ok(deck && !deck.blocked);
     assert.ok(deck.elevation - ground.elevation > 30);
     assert.equal(graph.status(graph.at(center(1267, 1540))), "blocked");
 
-    const start = center(1299, 1512);
-    const end = center(1242, 1577);
-    const narrow = { ...options, vehicleWidth: 0.9 };
-    const route = AutoPath.find(start, end, terrain, width, height, narrow);
-    assert.ok(route?.via.some(({ x, y }) => Math.hypot(x * columns - 1278.5, y * rows - 1540.5) < 5));
-    const narrowGraph = LayeredTerrain.create(terrain, collision, width, height, narrow);
-    assert.equal(narrowGraph.path([start, ...route.via, end]), "clear");
+    assert.equal(graph.status(graph.at(center(1231, 1570))), "blocked");
+    const [riverbed, seam] = graph.levels(center(1275, 1540));
+    assert.ok(seam && !seam.blocked);
+    assert.ok(seam.elevation - riverbed.elevation > 30);
+
+    const start = center(1297, 1508);
+    const end = center(1231, 1583);
+    const vehicle = { ...options, vehicleWidth: 2.62 };
+    const route = AutoPath.find(start, end, terrain, width, height, vehicle);
+    assert.ok(route?.via.some(({ x, y }) => Math.hypot(x * columns - 1277.5, y * rows - 1540.5) < 6));
+    const vehicleGraph = LayeredTerrain.create(terrain, collision, width, height, vehicle);
+    assert.equal(vehicleGraph.path([start, ...route.via, end]), "clear");
   });
 
   await t.test("the lower route enters from the southwest", () => {
