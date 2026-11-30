@@ -319,6 +319,20 @@ test("Belaya samples the rail bridge deck and connects the southwest tunnel entr
     assert.equal(deck.surface.type, "Wood");
   });
 
+  await t.test("shallow water beside the road bridge leaves the barriers and rocks blocked", () => {
+    const upper = { at: (column, row) => collision.surfaceLayers.cells[row * columns + column]?.at(-1) };
+    const label = (point) => Collision.overlayLabelAt(point.x, point.y, collision, collision.water, upper);
+    for (const [column, row] of [[1537, 1485], [1623, 1482]]) {
+      const point = center(column, row);
+      const depth = Terrain.wadingDepthInCell(collision.wadingWater, column, row);
+      assert.ok(depth >= 10 && depth < 150);
+      assert.equal(label(point), "Clear ground");
+      assert.equal(graph.status(graph.at(point)), "clear");
+    }
+    assert.equal(label(center(1562, 1486)), "Solid obstacle");
+    assert.equal(label(center(1595, 1470)), "Solid obstacle");
+  });
+
   await t.test("a narrow route crosses the deck above the blocked bridge structure", () => {
     const [ground, deck] = graph.levels(center(1275, 1527));
     assert.ok(ground?.blocked);

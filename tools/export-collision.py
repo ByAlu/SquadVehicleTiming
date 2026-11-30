@@ -2,6 +2,7 @@
 
 from array import array
 from base64 import b64decode, b64encode
+from contextlib import contextmanager
 import gzip
 import json
 import math
@@ -58,6 +59,40 @@ def layer_zone_actors():
     actor_subsystem = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     zone_types = (unreal.SQTeamPrep, unreal.SQProtectionZone)
     return [actor for actor in actor_subsystem.get_all_level_actors() if isinstance(actor, zone_types)]
+
+
+def river_splines(name):
+    if name != "Belaya Pass":
+        return set()
+    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
+    return {component for actor in actors if isinstance(actor, unreal.LandscapeProxy)
+            for component in actor.get_components_by_class(unreal.SplineMeshComponent)
+            if component.is_collision_enabled()
+            and (mesh := TERRAIN["SDK"]["property_value"](component, "static_mesh")) is not None
+            and mesh.get_name() == "SM_env_river"}
+
+
+@contextmanager
+def ignore_river_obstacles(components):
+    # Belaya's river splines use WorldStatic. Keep them available to component water traces.
+    channel = unreal.CollisionChannel.ECC_VEHICLE
+    responses = {}
+    try:
+        for component in components:
+            responses[component] = component.get_collision_response_to_channel(channel)
+            component.set_collision_response_to_channel(channel, unreal.CollisionResponseType.ECR_IGNORE)
+        yield
+    finally:
+        for component, response in responses.items():
+            component.set_collision_response_to_channel(channel, response)
+
+
+def trace_water_surface(component, start, end, river):
+    # The river's complex surface gives the water level. Its simple hull can sit higher.
+    trace = component.line_trace_component
+    if river:
+        return trace(start, end, True, False, False)
+    return trace(start, end, False, False, False) or trace(start, end, True, False, False)
 
 
 def find_support(world, x, y, cache, ignored_actors=()):
@@ -143,13 +178,15 @@ def scan_water(collision, columns, rows, bounds, minimum_depth_cm, include_unsup
     water = bytearray(columns * rows)
     # Vehicle traces can pass through overlap-only water, so trace the water components directly.
     water_components = []
+    river = river_splines(collision["map"])
     for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
         for component in actor.get_components_by_class(unreal.PrimitiveComponent):
-            if (component.get_collision_object_type() == unreal.CollisionChannel.ECC_WATER
+            if ((component in river or component.get_collision_object_type() == unreal.CollisionChannel.ECC_WATER)
                     and component.get_collision_enabled() != unreal.CollisionEnabled.NO_COLLISION):
                 water_components.append(component)
     unreal.log(f"Squad collision: {collision['map']} has {len(water_components)} water components.")
     for component in water_components:
+        is_river = component in river
         center, extent, _ = TRACE.get_component_bounds(component)
         top = center.z + extent.z + 10
         bottom = center.z - extent.z - 10
@@ -157,7 +194,6 @@ def scan_water(collision, columns, rows, bounds, minimum_depth_cm, include_unsup
         last_column = min(columns, math.floor((center.x + extent.x - x_min) / dx - 0.5) + 1)
         first_row = max(0, math.ceil((center.y - extent.y - y_min) / dy - 0.5))
         last_row = min(rows, math.floor((center.y + extent.y - y_min) / dy - 0.5) + 1)
-        trace = component.line_trace_component
         for row in range(first_row, last_row):
             y = ys[row]
             for column in range(first_column, last_column):
@@ -169,7 +205,7 @@ def scan_water(collision, columns, rows, bounds, minimum_depth_cm, include_unsup
                 if cutoff >= top:
                     continue
                 start, end = unreal.Vector(xs[column], y, top), unreal.Vector(xs[column], y, cutoff)
-                hit = trace(start, end, False, False, False) or trace(start, end, True, False, False)
+                hit = trace_water_surface(component, start, end, is_river)
                 if hit is not None:
                     if record_depth:
                         depth_cm = round(hit[0].z - height * 10)
@@ -317,7 +353,7 @@ def overhead_clearance(world, x, y, z, normal, dx, dy, ignored, rocks=None):
     return max(0, math.floor(result[4].z - 1 - z)) if not result[1] else 0
 
 
-def export_layers(world, metadata, bounds, region, names, rocks=None):
+def export_layers(world, metadata, bounds, region, names, rocks=None, river=()):
     grid = metadata["grid"]
     dx, dy = grid["columnSpacingMeters"] * 100, grid["rowSpacingMeters"] * 100
     x_min, y_min = min(bounds.min.x, bounds.max.x), min(bounds.min.y, bounds.max.y)
@@ -335,9 +371,10 @@ def export_layers(world, metadata, bounds, region, names, rocks=None):
         for component in actor.get_components_by_class(unreal.PrimitiveComponent):
             if not component.is_collision_enabled():
                 continue
-            if component.get_collision_object_type() == unreal.CollisionChannel.ECC_WATER:
+            is_river = component in river
+            if is_river or component.get_collision_object_type() == unreal.CollisionChannel.ECC_WATER:
                 center, extent, _ = TRACE.get_component_bounds(component)
-                water.append((component, center, extent))
+                water.append((component, center, extent, is_river))
             elif not region:
                 landscape, roadway = is_support(component, actor, support_cache, tunnel_floors=True)
                 if not landscape and roadway:
@@ -376,12 +413,11 @@ def export_layers(world, metadata, bounds, region, names, rocks=None):
                 if any(is_support(component, component.get_owner(), base_support_cache)):
                     continue
             water_height = -math.inf
-            for component, center, extent in water:
+            for component, center, extent, is_river in water:
                 if abs(x - center.x) <= extent.x and abs(y - center.y) <= extent.y:
                     start = unreal.Vector(x, y, center.z + extent.z + 10)
                     end = unreal.Vector(x, y, center.z - extent.z - 10)
-                    trace = component.line_trace_component
-                    hit = trace(start, end, False, False, False) or trace(start, end, True, False, False)
+                    hit = trace_water_surface(component, start, end, is_river)
                     if hit is not None:
                         water_height = max(water_height, hit[0].z)
             levels = []
@@ -444,6 +480,13 @@ def export_map(entry, spacing, collider_objects=False, water=False, layers=False
         COLLIDERS["export_colliders"](world_path, entry["name"], (x_min, y_min, x_max, y_max),
                                       ROOT / "maps" / entry["name"] / "colliders.ndjson.gz")
         return
+    river = river_splines(entry["name"])
+    with ignore_river_obstacles(river):
+        export_solid_collision(entry, world, bounds, columns, row_count, dx, dy, layers, layer_bounds, river)
+
+
+def export_solid_collision(entry, world, bounds, columns, row_count, dx, dy, layers, layer_bounds, river):
+    x_min, y_min = min(bounds.min.x, bounds.max.x), min(bounds.min.y, bounds.max.y)
     output = ROOT / "maps" / entry["name"] / "collision.js"
     rocks = vehicle_rock_components() if entry["name"] == "Anvil" else None
     if rocks:
@@ -460,7 +503,7 @@ def export_map(entry, spacing, collider_objects=False, water=False, layers=False
         project = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir()))
         layer_data = export_layers(world, metadata or {"map": entry["name"], "grid": {
             "columns": columns, "rows": row_count, "columnSpacingMeters": dx / 100, "rowSpacingMeters": dy / 100}},
-            bounds, layer_bounds, TERRAIN["surface_names"](project), rocks)
+            bounds, layer_bounds, TERRAIN["surface_names"](project), rocks, river)
         if layers:
             metadata["surfaceLayers"] = layer_data
             write_collision(output, metadata)
