@@ -63,6 +63,22 @@ test("layer-aware detours can follow ramps even when the local floor index chang
   assert.equal(await pending, null);
 });
 
+test("layered auto-routing can reach a destination past 200,000 cells", async () => {
+  const columns = 200001;
+  const grid = { columns, rows: 2 };
+  const terrain = { grid: { columns: 1, rows: 1 }, rows: [[[0, 0, 0, 0]]], surfaces: [{ type: "Asphalt" }] };
+  const collision = { grid, rows: [`.${"#".repeat(columns - 2)}.`, ".".repeat(columns)],
+    surfaceLayers: { surfaces: [], cells: {} } };
+  const start = { x: 0.5 / columns, y: 0.25 };
+  const end = { x: (columns - 0.5) / columns, y: 0.25 };
+  const options = { collision, speedKmh: 60 };
+  const result = await AutoPath.findAsync(start, end, terrain, columns, 2, options);
+
+  assert.equal(result?.direct, false);
+  const graph = LayeredTerrain.create(terrain, collision, columns, 2, options);
+  assert.equal(graph.path([start, ...result.via, end]), "clear");
+});
+
 test("auto-routing finds a clear detour through the Logar Valley compound", async (t) => {
   const name = "Logar Valley";
   useMapFiles(t, name);

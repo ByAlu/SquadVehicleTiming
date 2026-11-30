@@ -5,8 +5,6 @@ const AutoPath = (() => {
   const collisionMath = typeof module === "undefined" ? Collision : require("./collision.js");
   const layeredTerrain = typeof module === "undefined" ? LayeredTerrain : require("./layered-terrain.js");
   const directions = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]];
-  const searchLimit = 200000;
-  const limitReached = { limit: true };
 
   class MinQueue {
     entries = [];
@@ -108,7 +106,6 @@ const AutoPath = (() => {
         const spent = time + distance * Math.hypot(1, grade) * (1 / speedAt(floor, grade) + 1 / speedAt(target, grade)) / 2;
         const known = reached.get(next);
         if (known && known.time <= spent) continue;
-        if (!known && reached.size >= searchLimit) return fallback ?? limitReached;
         reached.set(next, { time: spent, previous: id });
         queue.push({ id: next, time: spent, cost: spent + heuristic(x + sx, y + sy) });
       }
@@ -310,7 +307,7 @@ const AutoPath = (() => {
     const iterator = search(start, end, terrain, width, height, options);
     let result = iterator.next();
     while (!result.done) result = iterator.next();
-    return result.value === limitReached ? null : result.value;
+    return result.value;
   }
 
   async function findAsync(start, end, terrain, width, height, options) {

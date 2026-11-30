@@ -705,16 +705,14 @@ async function autoRouteLink() {
     autoPathStatus.textContent = "Auto-routing failed. Try the link again.";
     return;
   }
-  const { routes, changed, routed, detours, failures, limited } = result;
+  const { routes, changed, routed, detours, failures } = result;
   if (!routed) {
-    autoPathStatus.textContent = limited ? "Search limit reached. Try a shorter link." :
-      "No route found through sampled terrain and collision cells. Try a different pair of nodes.";
+    autoPathStatus.textContent = "No route found through sampled terrain and collision cells. Try a different pair of nodes.";
     return;
   }
   if (changed) setLinkRoutes(node, routes);
   const failed = failures ? ` No route for ${failures}.` : "";
-  const stopped = limited ? ` Search limit reached for ${limited}. Try a shorter link.` : "";
-  autoPathStatus.textContent = `Routed ${routed} ground ${routed === 1 ? "vehicle" : "vehicles"}. ${detours} using a detour.${failed}${stopped}`;
+  autoPathStatus.textContent = `Routed ${routed} ground ${routed === 1 ? "vehicle" : "vehicles"}. ${detours} using a detour.${failed}`;
 }
 
 function cancelAutoRoute() {
@@ -728,7 +726,6 @@ async function findLinkRoutes(node, width, height, signal) {
   let routed = 0;
   let detours = 0;
   let failures = 0;
-  let limited = 0;
   let changed = false;
   const hasWading = collisionGrid?.wadingWater || terrainGrid.surfaces.some(({ type }) => type === "Water");
   for (const [index, comparison] of comparisons) {
@@ -750,10 +747,6 @@ async function findLinkRoutes(node, width, height, signal) {
       searches.set(key, { result, straight, detour });
     }
     const { result, straight, detour } = searches.get(key);
-    if (result?.limit) {
-      limited++;
-      continue;
-    }
     if (!result) {
       failures++;
       continue;
@@ -773,7 +766,7 @@ async function findLinkRoutes(node, width, height, signal) {
       changed = true;
     }
   }
-  return { routes, changed, routed, detours, failures, limited };
+  return { routes, changed, routed, detours, failures };
 }
 
 function removeAutoRoute() {
