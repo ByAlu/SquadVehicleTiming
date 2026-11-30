@@ -307,6 +307,18 @@ test("Belaya samples the rail bridge deck and connects the southwest tunnel entr
   const options = { collision, speedKmh: 55, vehicleWidth: 2.3, vehicleHeight: 2.2 };
   const graph = LayeredTerrain.create(terrain, collision, width, height, options);
 
+  await t.test("SDK paint classifies the terrain and the ground below the bridge", () => {
+    for (const [column, row, type] of [[100, 100, "Snow"], [1357, 1452, "Mud"]]) {
+      const cell = Terrain.cellAt(terrain, column, row);
+      assert.equal(terrain.surfaces[cell[3]].type, type);
+      assert.equal(terrain.surfaces[cell[3]].materialSource, "landscape-layer");
+    }
+    const [ground, deck] = graph.levels(center(1267, 1540));
+    assert.equal(ground.surface.type, "Mud");
+    assert.equal(ground.surface.materialSource, "landscape-layer");
+    assert.equal(deck.surface.type, "Wood");
+  });
+
   await t.test("a narrow route crosses the deck above the blocked bridge structure", () => {
     const [ground, deck] = graph.levels(center(1275, 1527));
     assert.ok(ground?.blocked);

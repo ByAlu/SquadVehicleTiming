@@ -20,6 +20,7 @@ PAINT = runpy.run_path(str(Path(__file__).with_name("landscape-materials.py")))
 CELL = Struct("<hiiH")
 MISSING_GRADE = -2147483648
 EMPTY_CELL = (-32768, MISSING_GRADE, MISSING_GRADE, 0)
+PAINTED_LANDSCAPE_MAPS = {"Al Basrah", "Belaya Pass"}
 
 
 def surface_names(project):
@@ -153,10 +154,7 @@ def export_asset(asset, exporter, filename):
         raise RuntimeError(f"Could not export {asset.get_path_name()}: {list(task.errors)}.")
 
 
-def read_landscape_materials(path, grid):
-    materials = [None]
-    indices = {}
-
+def read_landscape_materials(path, grid, materials, indices, samples, world_transform=None):
     def resolve_layer(asset_path):
         layer = unreal.load_asset(asset_path)
         material = SDK["property_value"](layer, "phys_material")
@@ -180,16 +178,44 @@ def read_landscape_materials(path, grid):
 
     with TemporaryDirectory() as temporary:
         directory = Path(temporary)
-        return materials, PAINT["sample_materials"](path, grid, resolve_layer, read_texture)
+        PAINT["sample_materials"](path, grid, resolve_layer, read_texture, samples, world_transform)
 
 
-def sample_landscape_materials(landscape, grid):
+def sample_landscape_materials(name, component, grid, paint_grids):
+    # Belaya stores its paint textures on streaming proxies.
+    landscape = None if name == "Belaya Pass" else component.get_owner().get_landscape_actor()
+    if landscape in paint_grids:
+        return paint_grids[landscape]
+    landscapes = [landscape]
+    if landscape is None:
+        actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
+        landscapes = [actor for actor in actors if isinstance(actor, unreal.LandscapeProxy)
+                      and actor.get_components_by_class(unreal.LandscapeComponent)]
+    materials = [None]
+    indices = {}
+    samples = bytearray(grid["columns"] * grid["rows"])
     with TemporaryDirectory() as temporary:
         path = Path(temporary) / "landscape.t3d"
-        export_asset(landscape, unreal.ActorExporterT3D(), path)
-        result = read_landscape_materials(path, grid)
-    unreal.log(f"Squad terrain: sampled {grid['columns']}x{grid['rows']} painted material cells.")
-    return result
+        for actor in landscapes:
+            transform = None
+            exporter = unreal.ActorExporterT3D()
+            if isinstance(actor, unreal.LandscapeStreamingProxy):
+                exporter = unreal.ObjectExporterT3D()
+                rotation = actor.get_actor_rotation()
+                if any((rotation.pitch, rotation.yaw, rotation.roll)):
+                    raise ValueError("Landscape paint sampling requires an axis-aligned landscape.")
+                section = actor.get_components_by_class(unreal.LandscapeComponent)[0]
+                location = section.get_world_location()
+                scale = actor.get_actor_scale3d()
+                transform = ((location.x - section.section_base_x * scale.x,
+                              location.y - section.section_base_y * scale.y), (scale.x, scale.y))
+            export_asset(actor, exporter, path)
+            read_landscape_materials(path, grid, materials, indices, samples, transform)
+            path.unlink()
+    if not any(samples):
+        raise ValueError("The landscape paint layers returned no physical material samples.")
+    paint_grids[landscape] = materials, samples
+    return materials, samples
 
 
 def export_map(entry, spacing_m, names, version):
@@ -256,13 +282,11 @@ def export_map(entry, spacing_m, names, version):
                         grade_right = round(-1000 * normal.x / normal.z) if normal.z > 0.01 else MISSING_GRADE
                         grade_down = round(-1000 * normal.y / normal.z) if normal.z > 0.01 else MISSING_GRADE
                         painted = None
-                        if (name == "Al Basrah" and material is None
+                        if (name in PAINTED_LANDSCAPE_MAPS and material is None
                                 and isinstance(component, unreal.LandscapeHeightfieldCollisionComponent)):
                             if component not in component_grids:
-                                landscape = component.get_owner().get_landscape_actor()
-                                if landscape not in paint_grids:
-                                    paint_grids[landscape] = sample_landscape_materials(landscape, metadata["grid"])
-                                component_grids[component] = paint_grids[landscape]
+                                component_grids[component] = sample_landscape_materials(
+                                    name, component, metadata["grid"], paint_grids)
                             materials, samples = component_grids[component]
                             painted = materials[samples[row * cols_count + col]]
                         surface = surface_id(component, material, face_index, names, surfaces, indices, material_cache,

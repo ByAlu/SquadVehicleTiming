@@ -387,12 +387,10 @@ def export_layers(world, metadata, bounds, region, names, rocks=None):
             levels = []
             for (impact, normal, component, material, face), clearance in zip(floors, clearances):
                 painted = None
-                if (metadata["map"] == "Al Basrah" and material is None
+                if (metadata["map"] in TERRAIN["PAINTED_LANDSCAPE_MAPS"] and material is None
                         and isinstance(component, unreal.LandscapeHeightfieldCollisionComponent)):
-                    landscape = component.get_owner().get_landscape_actor()
-                    if landscape not in paint_grids:
-                        paint_grids[landscape] = TERRAIN["sample_landscape_materials"](landscape, paint_grid)
-                    materials, samples = paint_grids[landscape]
+                    materials, samples = TERRAIN["sample_landscape_materials"](
+                        metadata["map"], component, paint_grid, paint_grids)
                     painted = materials[samples[(row - top) * (right - left) + column - left]]
                 surface = TERRAIN["surface_id"](component, material, face, names, surfaces, indices, material_cache,
                                                 painted)

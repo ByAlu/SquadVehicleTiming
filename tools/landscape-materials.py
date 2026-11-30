@@ -6,12 +6,12 @@ import re
 from struct import unpack_from
 
 
-ROOT = re.compile(rb'   Begin Object Name="RootComponent0" ')
-COMPONENT = re.compile(rb'   Begin Object Name="LandscapeComponent_\d+" ')
-TEXTURE = re.compile(rb"""   Begin Object Name="(Weightmap_\d+)" ExportPath="/Script/Engine.Texture2D'([^']+)'""")
+ROOT = re.compile(rb'Begin Object (?:Class=\S+ )?Name="RootComponent0"\s')
+COMPONENT = re.compile(rb'Begin Object (?:Class=\S+ )?Name="LandscapeComponent_\d+"\s')
+TEXTURE = re.compile(rb"""Begin Object (?:Class=\S+ )?Name="([^"]+)" ExportPath="/Script/Engine.Texture2D'([^']+)'""")
 ALLOCATION = re.compile(rb"WeightmapLayerAllocations\(\d+\)=\(LayerInfo=\"[^']+'([^']+)'")
 TEXTURE_REFERENCE = re.compile(rb"WeightmapTextures\((\d+)\)=\"[^']+'([^']+)'")
-GEOMETRY = re.compile(rb"(SectionBase[XY]|ComponentSizeQuads|SubsectionSizeQuads|NumSubsections)=(\d+)")
+GEOMETRY = re.compile(rb"(SectionBase[XY]|ComponentSizeQuads|SubsectionSizeQuads|NumSubsections)=(-?\d+)")
 TRANSFORM = re.compile(rb"(RelativeLocation|RelativeScale3D)=\(X=([^,]+),Y=([^,]+),")
 CHANNELS = (2, 1, 0, 3)  # The layer indices are RGBA, while the source bytes are BGRA.
 
@@ -21,29 +21,35 @@ def read_landscape(stream):
     components = []
     texture_sources = {}
     object_kind = None
+    object_indent = -1
     while line := stream.readline():
-        if line.startswith(b"   Begin Object Name="):
+        fields = line.lstrip()
+        indent = len(line) - len(fields)
+        if fields.startswith(b"Begin Object "):
+            if match := TEXTURE.match(fields):
+                texture_sources[match[1]] = match[2].decode()
+            if object_kind is not None and indent > object_indent:
+                continue
             object_kind = None
-            if ROOT.match(line):
+            if ROOT.match(fields):
                 object_kind = "root"
-            elif COMPONENT.match(line):
+                object_indent = indent
+            elif COMPONENT.match(fields):
                 object_kind = "component"
+                object_indent = indent
                 component = {}
                 layers = []
                 textures = {}
-            elif match := TEXTURE.match(line):
-                texture_sources[match[1]] = match[2].decode()
-        elif line.rstrip() == b"   End Object":
-            if object_kind == "component":
+        elif indent == object_indent and fields.rstrip() == b"End Object":
+            if object_kind == "component" and b"ComponentSizeQuads" in component:
                 components.append((component, layers, textures))
             object_kind = None
-        elif object_kind == "root":
-            if match := TRANSFORM.match(line.lstrip()):
+        elif object_kind == "root" and indent == object_indent + 3:
+            if match := TRANSFORM.match(fields):
                 transform[match[1]] = (float(match[2]), float(match[3]))
-            elif line.lstrip().startswith(b"RelativeRotation="):
+            elif fields.startswith(b"RelativeRotation="):
                 raise ValueError("Landscape paint sampling requires an axis-aligned landscape.")
-        elif object_kind == "component":
-            fields = line.lstrip()
+        elif object_kind == "component" and indent == object_indent + 3:
             if match := GEOMETRY.match(fields):
                 component[match[1]] = int(match[2])
             elif match := ALLOCATION.match(fields):
@@ -97,15 +103,15 @@ def sample_axes(coordinates, base, last_vertex, subsection_size):
     return first, indices
 
 
-def sample_materials(path, grid, resolve_layer, read_texture):
+def sample_materials(path, grid, resolve_layer, read_texture, samples, world_transform=None):
     """Sample the final weightmap textures referenced by the SDK's actor export."""
     columns, rows = grid["columns"], grid["rows"]
-    samples = bytearray(columns * rows)
     physical_layers = {}
     with path.open("rb") as stream:
         transform, components, texture_sources = read_landscape(stream)
-        origin_x, origin_y = transform[b"RelativeLocation"]
-        scale_x, scale_y = transform[b"RelativeScale3D"]
+        origin, scale = world_transform or (transform[b"RelativeLocation"], transform[b"RelativeScale3D"])
+        origin_x, origin_y = origin
+        scale_x, scale_y = scale
         x_min, y_min = grid["topLeftWorldCm"]
         dx = grid["columnSpacingMeters"] * 100 / scale_x
         dy = grid["rowSpacingMeters"] * 100 / scale_y
@@ -129,7 +135,8 @@ def sample_materials(path, grid, resolve_layer, read_texture):
                 material_id, minimum = physical_layers[layer]
                 if texture not in weights:
                     expected = size + component[b"NumSubsections"]
-                    weights[texture] = read_texture(texture_sources[textures[texture]], expected)
+                    reference = textures[texture]
+                    weights[texture] = read_texture(texture_sources.get(reference, reference.decode()), expected)
                 paint.append((weights[texture], channel, material_id, minimum))
             stride = (size + component[b"NumSubsections"]) * 4
             for row, (texel_y, fy) in enumerate(texels_y, first_y):
@@ -146,6 +153,3 @@ def sample_materials(path, grid, resolve_layer, read_texture):
                         if weight > best and weight >= minimum:
                             best = weight
                             samples[base + column] = material_id
-    if not any(samples):
-        raise ValueError("The landscape paint layers returned no physical material samples.")
-    return samples
