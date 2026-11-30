@@ -275,6 +275,41 @@ function loadMapCollision(t, name) {
   return Collision.load({ name }, script.window.squadWaterData[name], script.window.squadWadingWaterData[name]);
 }
 
+test("Belaya samples the rail bridge deck and connects the southwest tunnel entrance", async (t) => {
+  const name = "Belaya Pass";
+  const collision = await loadMapCollision(t, name);
+  const terrain = await Terrain.load({ name });
+  const { columns, rows, columnSpacingMeters, rowSpacingMeters } = collision.grid;
+  const width = columns * columnSpacingMeters;
+  const height = rows * rowSpacingMeters;
+  const center = (column, row, layer) => ({ x: (column + 0.5) / columns, y: (row + 0.5) / rows, layer });
+  const options = { collision, speedKmh: 55, vehicleWidth: 2.3, vehicleHeight: 2.2 };
+  const graph = LayeredTerrain.create(terrain, collision, width, height, options);
+
+  await t.test("a narrow route crosses the deck above the blocked bridge structure", () => {
+    const [ground, deck] = graph.levels(center(1275, 1527));
+    assert.ok(ground?.blocked);
+    assert.ok(deck && !deck.blocked);
+    assert.ok(deck.elevation - ground.elevation > 30);
+    assert.equal(graph.status(graph.at(center(1267, 1540))), "blocked");
+
+    const start = center(1299, 1512);
+    const end = center(1242, 1577);
+    const narrow = { ...options, vehicleWidth: 0.9 };
+    const route = AutoPath.find(start, end, terrain, width, height, narrow);
+    assert.ok(route?.via.some(({ x, y }) => Math.hypot(x * columns - 1278.5, y * rows - 1540.5) < 5));
+    const narrowGraph = LayeredTerrain.create(terrain, collision, width, height, narrow);
+    assert.equal(narrowGraph.path([start, ...route.via, end]), "clear");
+  });
+
+  await t.test("the lower route enters from the southwest", () => {
+    const start = center(1357, 1452, 0);
+    const end = center(1380, 1431, 0);
+    assert.equal(graph.segment(start, end), "clear");
+    assert.equal(AutoPath.find(start, end, terrain, width, height, options)?.direct, true);
+  });
+});
+
 test("Anvil blocks low cliff rocks and boulders that overlap the vehicle footprint", async (t) => {
   const name = "Anvil";
   const collision = await loadMapCollision(t, name);

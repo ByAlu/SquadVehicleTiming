@@ -22,7 +22,7 @@ PROFILE = "Vehicle"
 TRACE = unreal.SystemLibrary
 DEBUG = unreal.DrawDebugTrace.NONE
 SURFACE_NAMES = re.compile(
-    r"(?:^|[^a-z])(?:road|bridge(?:small|medium|large|long|short)?|asphalt|street|overpass|viaduct)"
+    r"(?:^|[^a-z])(?:road|bridge(?:small|medium|large|long|short)?|railbridge|asphalt|street|overpass|viaduct)"
     r"\d*(?:v\d+)?(?:[^a-z]|$)", re.I)
 TUNNEL_FLOOR_NAMES = re.compile(r"tunnel.*(?:floor|ground)|(?:floor|ground).*tunnel", re.I)
 ROCK_MESH_NAMES = re.compile(r"rock(?!et)|boulder|cliff|sandstone", re.I)
@@ -323,7 +323,7 @@ def export_layers(world, metadata, bounds, region, names, rocks=None):
     x_min, y_min = min(bounds.min.x, bounds.max.x), min(bounds.min.y, bounds.max.y)
     ignored = layer_zone_actors()
     ignored_set = set(ignored)
-    support_cache, indices, material_cache = {}, {}, {}
+    support_cache, base_support_cache, indices, material_cache = {}, {}, {}, {}
     water = []
     regions = []
     configured = region or LAYER_BOUNDS_METERS.get(metadata["map"])
@@ -371,7 +371,10 @@ def export_layers(world, metadata, bounds, region, names, rocks=None):
                 continue
             clearances = [overhead_clearance(world, x, y, floor[0].z, floor[1], dx, dy, ignored, rocks) for floor in floors]
             if len(floors) == 1 and clearances[0] is None:
-                continue
+                # The base scan cannot replace an exposed tunnel floor at the portal.
+                component = floors[0][2]
+                if any(is_support(component, component.get_owner(), base_support_cache)):
+                    continue
             water_height = -math.inf
             for component, center, extent in water:
                 if abs(x - center.x) <= extent.x and abs(y - center.y) <= extent.y:
