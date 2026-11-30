@@ -618,8 +618,9 @@ function updateButtons() {
       new Option(`${surfaceLevelName(index, levels.length)} · ${numeric.format(floor.elevation / 10)} m`, index)));
     nodeSurfaceSelect.value = graph.center(graph.at(selectedNode)).layer;
   }
-  autoPathButton.disabled = Boolean(routeSearch) || !selectedNode?.parent || !terrainGrid ||
-    collisionStatus === "loading" || !eligible || !calibrated;
+  autoPathButton.textContent = routeSearch ? "Cancel auto-route" : "Auto-route link";
+  autoPathButton.disabled = !routeSearch && (!selectedNode?.parent || !terrainGrid ||
+    collisionStatus === "loading" || !eligible || !calibrated);
   removeAutoPathButton.hidden = !selectedNode?.routes?.size;
   if (routeSearch) autoPathStatus.textContent = "Finding route…";
   else if (!selectedNode?.parent) autoPathStatus.textContent = "Select a child node to route from its parent.";
@@ -663,6 +664,12 @@ function changeNodeSurface() {
 }
 
 async function autoRouteLink() {
+  if (routeSearch) {
+    cancelAutoRoute();
+    updateButtons();
+    autoPathStatus.textContent = "Auto-routing canceled.";
+    return;
+  }
   if (autoPathButton.disabled) return;
   const node = selectedNode;
   const width = mapWidth;

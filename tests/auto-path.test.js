@@ -77,6 +77,11 @@ test("layered auto-routing can reach a destination past 200,000 cells", async ()
   assert.equal(result?.direct, false);
   const graph = LayeredTerrain.create(terrain, collision, columns, 2, options);
   assert.equal(graph.path([start, ...result.via, end]), "clear");
+
+  const controller = new AbortController();
+  const pending = AutoPath.findAsync(start, end, terrain, columns, 2, { ...options, signal: controller.signal });
+  setTimeout(() => controller.abort(), 0);
+  assert.equal(await pending, null);
 });
 
 test("auto-routing finds a clear detour through the Logar Valley compound", async (t) => {

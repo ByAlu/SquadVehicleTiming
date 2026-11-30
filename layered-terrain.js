@@ -4,7 +4,7 @@ const LayeredTerrain = (() => {
   const terrainMath = typeof module === "undefined" ? Terrain : require("./terrain.js");
   const collisionMath = typeof module === "undefined" ? Collision : require("./collision.js");
 
-  function create(terrain, collision, width, height, { vehicleWidth = 0, vehicleHeight = 0, waterSpeedKmh = 0 } = {}) {
+  function create(terrain, collision, width, height, { vehicleWidth = 0, vehicleHeight = 0, waterSpeedKmh = 0, cacheFloors = false } = {}) {
     const { columns, rows } = collision.grid;
     const size = columns * rows;
     const dx = width / columns;
@@ -16,6 +16,7 @@ const LayeredTerrain = (() => {
     const cells = layers.cells;
     const requiredHeight = vehicleHeight > 0 ? Math.ceil(vehicleHeight * 100) : 245;
     const footprint = collisionMath.clearance(collision, width, height, vehicleWidth);
+    const recentFloors = cacheFloors ? new Map() : null;
     const columnAt = (x) => Math.min(columns - 1, Math.floor(x * columns));
     const rowAt = (y) => Math.min(rows - 1, Math.floor(y * rows));
     const columnOf = (id) => (id % size) % columns;
@@ -23,6 +24,16 @@ const LayeredTerrain = (() => {
     const cellAt = (point) => rowAt(point.y) * columns + columnAt(point.x);
 
     function info(id) {
+      if (!recentFloors) return readFloor(id);
+      const cached = recentFloors.get(id);
+      if (cached !== undefined) return cached;
+      const floor = readFloor(id);
+      if (recentFloors.size === 4096) recentFloors.clear();
+      recentFloors.set(id, floor);
+      return floor;
+    }
+
+    function readFloor(id) {
       const cell = id % size;
       const level = Math.floor(id / size);
       const entries = cells[cell];
@@ -128,6 +139,7 @@ const LayeredTerrain = (() => {
       if (column < 0 || column >= columns || row < 0 || row >= rows) return null;
       const cell = row * columns + column;
       const next = bestNeighbor(from, cell);
+      if (next !== null && (cells[from % size]?.length ?? 1) === 1 && (cells[cell]?.length ?? 1) === 1) return next;
       // Both directions must agree about the continuation. A crossing never creates a vertical link.
       return next !== null && bestNeighbor(next, from % size) === from ? next : null;
     }

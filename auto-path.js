@@ -42,7 +42,7 @@ const AutoPath = (() => {
 
   function* findLayered(start, end, terrain, width, height, options) {
     const { collision, tracked, speedKmh, waterSpeedKmh, profile } = options;
-    const graph = layeredTerrain.create(terrain, collision, width, height, options);
+    const graph = layeredTerrain.create(terrain, collision, width, height, { ...options, cacheFloors: true });
     const from = graph.at(start);
     const to = graph.at(end);
     if (graph.status(from) !== "clear" || graph.status(to) !== "clear") return null;
@@ -51,16 +51,19 @@ const AutoPath = (() => {
     if (from === to || graph.segment(start, graph.center(from)) !== "clear" ||
         graph.segment(graph.center(to), end) !== "clear") return fallback;
     const { columns, rows } = collision.grid;
-    const reached = new Map([[from, { time: 0, previous: null }]]);
     const dxMeters = width / columns;
     const dyMeters = height / rows;
-    const goalX = graph.columnOf(to);
-    const goalY = graph.rowOf(to);
-    const fastest = Math.max(waterSpeedKmh || 0, speedKmh * terrainMath.paceForGrade(-terrainMath.maxGrade, 1)) / 3.6;
-    const heuristic = (x, y) => Math.hypot((x - goalX) * dxMeters, (y - goalY) * dyMeters) / fastest;
+    // An estimated cruising speed keeps each frontier moving toward the opposite end.
+    const referenceSpeed = Math.max(waterSpeedKmh || 0, speedKmh * 0.75) / 3.6;
     const steps = directions.map(([x, y]) => ({ x, y, distance: Math.hypot(x * dxMeters, y * dyMeters) }));
-    const queue = new MinQueue();
-    queue.push({ id: from, time: 0, cost: heuristic(graph.columnOf(from), graph.rowOf(from)) });
+    const searches = [[from, to], [to, from]].map(([startId, goalId]) => {
+      const goalX = graph.columnOf(goalId);
+      const goalY = graph.rowOf(goalId);
+      const estimate = (x, y) => Math.hypot((x - goalX) * dxMeters, (y - goalY) * dyMeters) / referenceSpeed;
+      const queue = new MinQueue();
+      queue.push({ id: startId, time: 0, cost: estimate(graph.columnOf(startId), graph.rowOf(startId)) });
+      return { queue, estimate, reached: new Map([[startId, { time: 0, previous: null }]]) };
+    });
 
     function speedAt(floor, grade) {
       if (floor.water) return waterSpeedKmh / 3.6;
@@ -69,16 +72,30 @@ const AutoPath = (() => {
         terrainMath.wadingSpeedLimitKmh(floor.depth, profile)) / 3.6;
     }
 
-    let visited = 0;
-    while (queue.entries.length) {
-      if (++visited % 128 === 0) yield;
+    // Expand both ends so a disconnected endpoint can finish the search from its smaller component.
+    let examined = 0;
+    while (searches.every(({ queue }) => queue.entries.length)) {
+      if (++examined % 128 === 0) yield;
+      const backward = examined % 2 === 0;
+      const { queue, estimate, reached } = searches[Number(backward)];
       const { id, time } = queue.pop();
-      if (time !== reached.get(id).time) continue;
-      if (id === to) {
+      const current = reached.get(id);
+      if (current.settled || time !== current.time) continue;
+      current.settled = true;
+      if (searches[Number(!backward)].reached.has(id)) {
+        const [forward, reverse] = searches;
+        const forwardIds = new Set();
+        for (let cell = id; cell !== null; cell = forward.reached.get(cell).previous) forwardIds.add(cell);
+        let meeting = id;
+        for (let cell = reverse.reached.get(id).previous; cell !== null; cell = reverse.reached.get(cell).previous) {
+          if (forwardIds.has(cell)) meeting = cell;
+        }
         const chain = [];
-        for (let current = id; current !== from; current = reached.get(current).previous) chain.push(graph.center(current));
-        chain.push(graph.center(from));
+        for (let cell = meeting; cell !== null; cell = forward.reached.get(cell).previous) chain.push(graph.center(cell));
         chain.reverse();
+        for (let cell = reverse.reached.get(meeting).previous; cell !== null; cell = reverse.reached.get(cell).previous) {
+          chain.push(graph.center(cell));
+        }
         const via = chain.filter((point, index) => {
           if (index === 0 || index === chain.length - 1) return true;
           const a = chain[index - 1];
@@ -89,7 +106,7 @@ const AutoPath = (() => {
         if (graph.path([start, ...via, end]) === "clear") return { via, direct };
         const detailed = chain.filter((point) => ![start, end].some((endpoint) =>
           point.x === endpoint.x && point.y === endpoint.y));
-        return graph.path([start, ...detailed, end]) === "clear" ? { via: detailed, direct } : fallback;
+        if (graph.path([start, ...detailed, end]) === "clear") return { via: detailed, direct };
       }
       const x = graph.columnOf(id);
       const y = graph.rowOf(id);
@@ -97,17 +114,19 @@ const AutoPath = (() => {
       const z = graph.elevation(floor);
       for (const { x: sx, y: sy, distance } of steps) {
         const next = graph.step(id, x + sx, y + sy);
-        if (next === from || graph.status(next) !== "clear" ||
-            graph.widthBlocked(graph.center(id), graph.center(next), id, next)) continue;
+        const known = reached.get(next);
+        if (known?.settled || graph.status(next) !== "clear") continue;
+        const edgeStart = backward ? next : id;
+        const edgeEnd = backward ? id : next;
+        if (graph.widthBlocked(graph.center(edgeStart), graph.center(edgeEnd), edgeStart, edgeEnd)) continue;
         const target = graph.info(next);
         const targetZ = graph.elevation(target);
         const grade = (floor.water && target.water) || z === null || targetZ === null ? 0 : Math.min(terrainMath.maxGrade,
-          Math.max(-terrainMath.maxGrade, (targetZ - z) / (10 * distance)));
+          Math.max(-terrainMath.maxGrade, (backward ? z - targetZ : targetZ - z) / (10 * distance)));
         const spent = time + distance * Math.hypot(1, grade) * (1 / speedAt(floor, grade) + 1 / speedAt(target, grade)) / 2;
-        const known = reached.get(next);
         if (known && known.time <= spent) continue;
         reached.set(next, { time: spent, previous: id });
-        queue.push({ id: next, time: spent, cost: spent + heuristic(x + sx, y + sy) });
+        queue.push({ id: next, time: spent, cost: spent + estimate(x + sx, y + sy) });
       }
     }
     return fallback;
