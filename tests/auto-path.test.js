@@ -354,6 +354,32 @@ test("Belaya samples the rail bridge deck and connects the southwest tunnel entr
     assert.equal(vehicleGraph.path([start, ...route.via, end]), "clear");
   });
 
+  await t.test("a 2.62 m vehicle crosses the smaller wooden bridge above the riverbed", () => {
+    const [riverbed, deck] = graph.levels(center(871, 1628));
+    assert.equal(deck?.surface.type, "Wood");
+    assert.equal(deck.blocked, false);
+    assert.ok(deck.elevation - riverbed.elevation > 30);
+
+    const start = center(887, 1611);
+    const end = center(862, 1642);
+    const vehicle = { ...options, vehicleWidth: 2.62 };
+    const vehicleGraph = LayeredTerrain.create(terrain, collision, width, height, vehicle);
+    const route = AutoPath.find(start, end, terrain, width, height, vehicle);
+    assert.ok(route);
+    const points = [start, ...route.via, end];
+    let deckMeters = 0;
+    for (let i = 1; i < points.length; i++) {
+      const [from, to] = [points[i - 1], points[i]];
+      const meters = Math.hypot((to.x - from.x) * width, (to.y - from.y) * height);
+      assert.equal(vehicleGraph.segment(from, to, (floor, fraction) => {
+        if (floor.surface?.type === "Wood" && Math.abs(floor.elevation - deck.elevation) < 5) {
+          deckMeters += meters * fraction;
+        }
+      }), "clear");
+    }
+    assert.ok(deckMeters > 20);
+  });
+
   await t.test("the lower route enters from the southwest", () => {
     const start = center(1357, 1452, 0);
     const end = center(1380, 1431, 0);

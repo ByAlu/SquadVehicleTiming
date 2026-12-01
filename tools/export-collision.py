@@ -39,10 +39,12 @@ WADING_ASSIGNMENT = "window.squadWadingWaterData = "
 DETAIL_BOUNDS_METERS = {"Harju": (2392, 1528, 2540, 1652)}
 # Harju's two bridges and their approaches.
 LAYER_BOUNDS_METERS = {"Harju": (2392, 1450, 2830, 1652), "Al Basrah": (2308, 945, 2470, 1983)}
-# The open side of Belaya's rail bridge runs diagonally between these minimap stations.
-BELAYA_RAIL_ROWS = (1516, 1578)
-BELAYA_RAIL_DIAGONALS = (2814, 2820)
-BELAYA_RAIL_Z_CM = -30280
+# Each lane gives its row bounds, midpoint column, column change per row,
+# deck elevation in centimeters, and a point on the original deck for its material.
+BELAYA_BRIDGE_LANES = (
+    ("rail bridge", 1516, 1578, 1270, -1, -30280, (1278.5, 1540.5)),
+    ("wooden bridge", 1614, 1638, 873.825, -0.85, -30335, (871.5, 1628.5)),
+)
 
 
 def is_support(component, actor, cache, *, tunnel_floors=False):
@@ -54,7 +56,8 @@ def is_support(component, actor, cache, *, tunnel_floors=False):
         # Harju's drivable track splines belong to the same actor as the landscape heightfield.
         track_spline = mesh_name == "Tracks_x3" and isinstance(component, unreal.SplineMeshComponent)
         name = f"{label} {mesh_name}"
-        roadway = track_spline or bool(SURFACE_NAMES.search(name) or (tunnel_floors and TUNNEL_FLOOR_NAMES.search(name)))
+        roadway = track_spline or mesh_name == "FootBridge" or bool(
+            SURFACE_NAMES.search(name) or (tunnel_floors and TUNNEL_FLOOR_NAMES.search(name)))
         cache[component] = (kind.startswith("Landscape"), roadway)
     return cache[component]
 
@@ -357,17 +360,28 @@ def overhead_clearance(world, x, y, z, normal, dx, dy, ignored, rocks=None):
     return max(0, math.floor(result[4].z - 1 - z)) if not result[1] else 0
 
 
-def belaya_rail_deck(world, grid, bounds, region, ignored):
+def belaya_bridge_decks(world, grid, bounds, region, ignored):
     if grid["columnSpacingMeters"] != 1 or grid["rowSpacingMeters"] != 1:
-        return None
+        return {}
     x_min, y_min = min(bounds.min.x, bounds.max.x), min(bounds.min.y, bounds.max.y)
-    top, bottom = BELAYA_RAIL_ROWS
-    min_diagonal, max_diagonal = BELAYA_RAIL_DIAGONALS
-    z = BELAYA_RAIL_Z_CM
-    rotation = unreal.Rotator(roll=0, pitch=0, yaw=-45)
+    verified = {}
+    for lane in BELAYA_BRIDGE_LANES:
+        if region and (region[3] <= lane[1] or region[1] >= lane[2]):
+            continue
+        verified.update(verify_belaya_bridge_deck(world, grid, x_min, y_min, region, ignored, lane))
+    return verified
+
+
+def verify_belaya_bridge_deck(world, grid, x_min, y_min, region, ignored, lane):
+    name, top, bottom, midpoint, slope, z, anchor = lane
+    rotation = unreal.Rotator(roll=0, pitch=0, yaw=math.degrees(math.atan2(-1, -slope)))
+    column_radius = 3
 
     def point(x, y, height):
         return unreal.Vector(x_min + x * 100, y_min + y * 100, height)
+
+    def lane_x(y):
+        return midpoint + (y - (top + bottom) / 2) * slope
 
     def hit(start, end, extent):
         result = TRACE.box_trace_single_by_profile(world, start, end, extent, rotation, PROFILE,
@@ -375,24 +389,23 @@ def belaya_rail_deck(world, grid, bounds, region, ignored):
         return values if result is not None and (values := result.to_tuple())[0] else None
 
     # Check the whole lane, with the same 45 cm step allowance as a standard cell.
-    # The outside corners of the 1 m cells are one diagonal unit past their centers.
-    half_width = (max_diagonal - min_diagonal + 2) * 50 / math.sqrt(2)
-    center_diagonal = (max_diagonal + min_diagonal) / 2
+    # Include the outside corners of the 1 m cells in the lateral clearance sweep.
+    half_width = (column_radius + (1 + abs(slope)) / 2) * 100 / math.hypot(1, slope)
     for clearance in (400, 245):
         middle = z + (45 + clearance) / 2
-        if hit(point(center_diagonal - bottom, bottom, middle), point(center_diagonal - top, top, middle),
+        if hit(point(lane_x(bottom), bottom, middle), point(lane_x(top), top, middle),
                unreal.Vector(135, half_width, (clearance - 45) / 2)) is None:
             break
     else:
-        unreal.log_warning("Squad collision: the open Belaya rail bridge lane did not pass its clearance sweep.")
-        return None
+        unreal.log_warning(f"Squad collision: Belaya's {name} lane did not pass its clearance sweep.")
+        return {}
 
-    # A short downward box can contact the deck across the gaps between ties.
+    # A short downward box can contact the deck across seams in the mesh.
     cells = set()
     support_cache = {}
     for row in range(top, min(bottom, grid["rows"])):
-        for diagonal in range(min_diagonal, max_diagonal + 1):
-            column = diagonal - row - 1
+        x = lane_x(row + 0.5)
+        for column in range(math.ceil(x - column_radius - 0.5), math.floor(x + column_radius - 0.5) + 1):
             if not 0 <= column < grid["columns"]:
                 continue
             if region and not (region[0] <= column + 0.5 < region[2] and region[1] <= row + 0.5 < region[3]):
@@ -402,26 +415,26 @@ def belaya_rail_deck(world, grid, bounds, region, ignored):
             if support is not None and support[10] is not None and any(is_support(support[10], support[9], support_cache)):
                 cells.add(row * grid["columns"] + column)
     if not cells:
-        return None
-    anchor = stacked_supports(world, x_min + 127850, y_min + 154050, {}, ignored)
-    deck = next((floor for floor in anchor if abs(floor[0].z - z) < 30), None)
+        return {}
+    anchor_x, anchor_y = anchor
+    floors = stacked_supports(world, x_min + anchor_x * 100, y_min + anchor_y * 100, {}, ignored)
+    deck = next((floor for floor in floors if abs(floor[0].z - z) < 30), None)
     if deck is None:
-        return None
-    unreal.log(f"Squad collision: verified {len(cells)} cells on Belaya's open rail bridge lane.")
-    return cells, z, clearance, deck
+        return {}
+    unreal.log(f"Squad collision: verified {len(cells)} cells on Belaya's {name} lane.")
+    return dict.fromkeys(cells, (z, clearance, deck))
 
 
-def apply_rail_deck_to_grid(metadata, rail_deck):
-    if rail_deck is None:
+def apply_bridge_decks_to_grid(metadata, bridge_decks):
+    if not bridge_decks:
         return
-    cells, z, _, _ = rail_deck
     columns = metadata["grid"]["columns"]
     heights = array("h")
     heights.frombytes(b64decode(metadata["elevationDmInt16Le"]))
     if sys.byteorder != "little":
         heights.byteswap()
     rows = {}
-    for index in cells:
+    for index, (z, _, _) in bridge_decks.items():
         row, column = divmod(index, columns)
         if row not in rows:
             rows[row] = list(metadata["rows"][row])
@@ -434,7 +447,7 @@ def apply_rail_deck_to_grid(metadata, rail_deck):
     metadata["elevationDmInt16Le"] = b64encode(heights.tobytes()).decode("ascii")
 
 
-def export_layers(world, metadata, bounds, region, names, rocks=None, river=(), rail_deck=None):
+def export_layers(world, metadata, bounds, region, names, rocks=None, river=(), bridge_decks=None):
     grid = metadata["grid"]
     dx, dy = grid["columnSpacingMeters"] * 100, grid["rowSpacingMeters"] * 100
     x_min, y_min = min(bounds.min.x, bounds.max.x), min(bounds.min.y, bounds.max.y)
@@ -446,10 +459,10 @@ def export_layers(world, metadata, bounds, region, names, rocks=None, river=(), 
     configured = region or LAYER_BOUNDS_METERS.get(metadata["map"])
     if configured:
         regions.append(tuple(offset * 100 for offset in configured))
-    if rail_deck and not region:
-        top, bottom = BELAYA_RAIL_ROWS
-        left, right = BELAYA_RAIL_DIAGONALS
-        regions.append(((left - bottom) * 100, top * 100, (right - top) * 100, bottom * 100))
+    if bridge_decks and not region:
+        for index in bridge_decks:
+            row, column = divmod(index, grid["columns"])
+            regions.append((column * dx, row * dy, (column + 1) * dx, (row + 1) * dy))
     for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
         if actor in ignored_set:
             continue
@@ -490,18 +503,18 @@ def export_layers(world, metadata, bounds, region, names, rocks=None, river=(), 
             x = x_min + (column + 0.5) * dx
             index = row * grid["columns"] + column
             floors = stacked_supports(world, x, y, support_cache, ignored)
-            rail = rail_deck and index in rail_deck[0]
-            if rail:
-                _, z, verified_clearance, (_, _, component, material, face) = rail_deck
+            deck = bridge_decks and bridge_decks.get(index)
+            if deck:
+                z, verified_clearance, (_, _, component, material, face) = deck
                 # Keep the separately sampled ground and other floors under the deck.
                 upper = (unreal.Vector(x, y, z), unreal.Vector(0, 0, 1), component, material, face)
                 floors = [upper] + [floor for floor in floors if floor[0].z <= z - 110]
             if not floors:
                 continue
-            sampled_floors = floors[1:] if rail else floors
+            sampled_floors = floors[1:] if deck else floors
             clearances = [overhead_clearance(world, x, y, floor[0].z, floor[1], dx, dy, ignored, rocks)
                           for floor in sampled_floors]
-            if rail:
+            if deck:
                 clearances.insert(0, verified_clearance)
             elif len(floors) == 1 and clearances[0] is None:
                 # The base scan cannot replace an exposed tunnel floor at the portal.
@@ -598,14 +611,14 @@ def export_solid_collision(entry, world, bounds, columns, row_count, dx, dy, lay
     grid = metadata["grid"] if metadata else {
         "columns": columns, "rows": row_count, "columnSpacingMeters": dx / 100, "rowSpacingMeters": dy / 100}
     ignored_actors = layer_zone_actors()
-    rail_deck = belaya_rail_deck(world, grid, bounds, layer_bounds, ignored_actors) if entry["name"] == "Belaya Pass" else None
+    bridge_decks = belaya_bridge_decks(world, grid, bounds, layer_bounds, ignored_actors) if entry["name"] == "Belaya Pass" else None
     if layers or max(dx, dy) <= 100:
         project = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir()))
         layer_data = export_layers(world, metadata or {"map": entry["name"], "grid": grid},
-                                   bounds, layer_bounds, TERRAIN["surface_names"](project), rocks, river, rail_deck)
+                                   bounds, layer_bounds, TERRAIN["surface_names"](project), rocks, river, bridge_decks)
         if layers:
             metadata["surfaceLayers"] = layer_data
-            apply_rail_deck_to_grid(metadata, rail_deck)
+            apply_bridge_decks_to_grid(metadata, bridge_decks)
             write_collision(output, metadata)
             return
     else:
@@ -615,7 +628,7 @@ def export_solid_collision(entry, world, bounds, columns, row_count, dx, dy, lay
     samples = sample_grid(world, x_min, y_min, columns, row_count, dx, dy, cache, ignored_actors, rocks)
     metadata = {"schemaVersion": 1, "map": entry["name"], "sourceWorld": world_path, "profile": PROFILE,
                 "grid": grid, **samples}
-    apply_rail_deck_to_grid(metadata, rail_deck)
+    apply_bridge_decks_to_grid(metadata, bridge_decks)
     rows = samples["rows"]
     blocked = sum(row.count("#") for row in rows)
     unknown = sum(row.count("?") for row in rows)

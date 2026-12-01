@@ -83,7 +83,7 @@ The dense grid still provides the usual single-surface cells. Sparse `surfaceLay
 
 Routing matches geometrically continuous surfaces in adjacent cells. Stacked floors in the same cell have separate route states. Vehicles can change floors by following a continuous approach such as a ramp. Water and clearance checks apply to the floor on the route.
 
-On Belaya Pass, the exporter checks the open side of the rail bridge with an aligned clearance sweep and short support probes. These probes keep the driving surface continuous across gaps between ties.
+On Belaya Pass, the exporter checks the open lanes on the rail bridge and the nearby wooden bridge with aligned clearance sweeps and short support probes. These probes keep the driving surfaces continuous across seams in the meshes.
 
 Use `-Layers` to refresh the stacked-surface records in an existing 1 m collision bundle. To limit that refresh to a specific region, supply its left, top, right, and bottom offsets in meters from the minimap's upper left. The refresh replaces the bundle's stacked-surface records.
 
