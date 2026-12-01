@@ -372,7 +372,8 @@ def black_coast_building_regions(x_min, y_min):
             continue
         for component in actor.get_components_by_class(unreal.StaticMeshComponent):
             mesh = component.get_editor_property("static_mesh")
-            if (not mesh or not BUILDING_MESH_NAMES.search(mesh.get_name()) or not component.is_collision_enabled()
+            if (not mesh or not component.is_collision_enabled()
+                    or not (BUILDING_MESH_NAMES.search(mesh.get_name()) or "/Buildings/" in mesh.get_path_name())
                     or component.get_collision_response_to_channel(unreal.CollisionChannel.ECC_VEHICLE)
                     != unreal.CollisionResponseType.ECR_BLOCK):
                 continue
@@ -401,17 +402,34 @@ def detailed_building_clearance(world, x, y, z, right, down, dx, dy, ignored, bu
     hit = TRACE.box_trace_single_by_profile(world, start, unreal.Vector(x, y, start.z - 1),
                                            unreal.Vector(dx / 2, dy / 2, 100), unreal.Rotator(),
                                            PROFILE, True, ignored, DEBUG, False)
-    if hit is None or not (result := hit.to_tuple())[0] or result[10] not in buildings:
-        return None
-    # Keep the measured height when the box reaches the underside of a roof.
-    return max(0, math.floor(result[5].z - z)) if result[7].z < -0.5 else 0
+    if hit is not None and (result := hit.to_tuple())[0] and result[10] in buildings:
+        # Keep the measured height when the box reaches the underside of a roof.
+        return max(0, math.floor(result[5].z - z)) if result[7].z < -0.5 else 0
+    # The body probe starts 45 cm above the support. Check structural faces below it,
+    # where a wall or foundation can be detectable even if the body starts inside it.
+    start.z = z + 25 + rise
+    hit = TRACE.box_trace_single_by_profile(world, start, unreal.Vector(x, y, start.z - 1),
+                                           unreal.Vector(dx / 2, dy / 2, 20), unreal.Rotator(),
+                                           PROFILE, True, ignored, DEBUG, False)
+    if hit is not None and (result := hit.to_tuple())[0] and result[10] in buildings and abs(result[7].z) < 0.5:
+        return 0
+    return None
 
 
-def enclosed_ground_cells(rows, candidates, layered_cells):
+def enclosed_ground_cells(rows, candidates, layered_cells, ground_floors):
     columns = len(rows[0])
-    pending = {row * columns + column for row, spans in candidates.items()
-               for left, right in spans for column in range(left, right)
-               if rows[row][column] == "." and row * columns + column not in layered_cells}
+
+    def is_open(index, status):
+        floor = ground_floors.get(index)
+        return floor[4] != 0 if floor is not None else status != "#" or index in layered_cells
+
+    pending = set()
+    for row, spans in candidates.items():
+        for column in (column for left, right in spans for column in range(left, right)):
+            index = row * columns + column
+            if index in ground_floors or (rows[row][column] == "." and index not in layered_cells):
+                if is_open(index, rows[row][column]):
+                    pending.add(index)
     while pending:
         pocket = [pending.pop()]
         visited = {pocket[0]}
@@ -428,8 +446,8 @@ def enclosed_ground_cells(rows, candidates, layered_cells):
                     pending.remove(neighbor)
                     visited.add(neighbor)
                     pocket.append(neighbor)
-                elif neighbor not in visited and (rows[y][x] != "#" or neighbor in layered_cells):
-                    # Unknown ground and stacked surfaces may contain exits.
+                elif neighbor not in visited and is_open(neighbor, rows[y][x]):
+                    # Unknown ground and separate floors may contain exits.
                     enclosed = False
         if enclosed:
             yield from pocket
@@ -439,10 +457,14 @@ def block_enclosed_building_cells(world, metadata, candidates, x_min, y_min, dx,
                                   ignored, buildings, support_cache, region):
     rows = metadata["rows"]
     columns = metadata["grid"]["columns"]
-    layered_cells = (metadata.get("surfaceLayers") or {}).get("cells", {})
+    layers = metadata.get("surfaceLayers") or {}
+    layered_cells = layers.get("cells", {})
+    # A single landscape floor is part of the ground despite its recorded overhead clearance.
+    ground_floors = {index: floors[0] for index, floors in layered_cells.items()
+                     if len(floors) == 1 and layers["surfaces"][floors[0][3]]["source"] == "landscape"}
     blocked_rows = {}
     blocked = 0
-    for index in enclosed_ground_cells(rows, candidates, layered_cells):
+    for index in enclosed_ground_cells(rows, candidates, layered_cells, ground_floors):
         row, column = divmod(index, columns)
         x_offset, y_offset = (column + 0.5) * dx, (row + 0.5) * dy
         if region and not (region[0] <= x_offset / 100 < region[2] and region[1] <= y_offset / 100 < region[3]):
@@ -459,6 +481,8 @@ def block_enclosed_building_cells(world, metadata, candidates, x_min, y_min, dx,
         if row not in blocked_rows:
             blocked_rows[row] = list(rows[row])
         blocked_rows[row][column] = "#"
+        if index in ground_floors:
+            ground_floors[index][4] = 0
         blocked += 1
     for row, line in blocked_rows.items():
         rows[row] = "".join(line)

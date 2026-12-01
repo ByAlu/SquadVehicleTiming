@@ -436,12 +436,18 @@ test("Black Coast ignores both staging barriers and detects overlapping physical
     [1846, 2761, true], // Concrete shed with low headroom.
     [2847, 1859, true], // Enclosed apartment interior.
     [2431, 2937, true], // Enclosed industrial office interior.
+    [1822, 1470, true], // Low wall in the northwest village.
+    [1847, 1402, true], // Office interior next to sampled ground clearance.
     [2002, 2596, false], // Open space under the Torpedo Factory roof.
   ]) {
     const point = { x: (column + 0.5) / 4600, y: (row + 0.5) / 4600 };
     assert.equal(Collision.overlayLabelAt(point.x, point.y, collision), blocked ? "Solid obstacle" : "Clear ground", `${column}, ${row}`);
     assert.equal(Collision.segment(point, point, collision), blocked ? "blocked" : "clear", `${column}, ${row}`);
   }
+  const floor = collision.surfaceLayers.cells[1403 * 4600 + 1850][0];
+  assert.equal(floor[4], 0);
+  assert.equal(Collision.overlayLabelAt(1850.5 / 4600, 1403.5 / 4600, collision, undefined,
+    { at: () => floor }), "Solid obstacle");
 });
 
 test("the Al Basrah ford limits the CTM131 to first gear over a non-Water terrain sample", async (t) => {
