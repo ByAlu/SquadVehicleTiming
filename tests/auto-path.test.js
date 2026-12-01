@@ -434,6 +434,8 @@ test("Black Coast ignores both staging barriers and detects overlapping physical
     [3326, 702, false], [3339, 702, true],
     [2590, 2950, false], [2592, 2949, true], [2603, 2948, true],
     [1846, 2761, true], // Concrete shed with low headroom.
+    [2847, 1859, true], // Enclosed apartment interior.
+    [2431, 2937, true], // Enclosed industrial office interior.
     [2002, 2596, false], // Open space under the Torpedo Factory roof.
   ]) {
     const point = { x: (column + 0.5) / 4600, y: (row + 0.5) / 4600 };

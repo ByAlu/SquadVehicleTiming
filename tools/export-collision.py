@@ -407,6 +407,64 @@ def detailed_building_clearance(world, x, y, z, right, down, dx, dy, ignored, bu
     return max(0, math.floor(result[5].z - z)) if result[7].z < -0.5 else 0
 
 
+def enclosed_ground_cells(rows, candidates, layered_cells):
+    columns = len(rows[0])
+    pending = {row * columns + column for row, spans in candidates.items()
+               for left, right in spans for column in range(left, right)
+               if rows[row][column] == "." and row * columns + column not in layered_cells}
+    while pending:
+        pocket = [pending.pop()]
+        visited = {pocket[0]}
+        enclosed = True
+        for index in pocket:
+            row, column = divmod(index, columns)
+            # Routes cannot move diagonally through a blocked corner.
+            for y, x in ((row - 1, column), (row + 1, column), (row, column - 1), (row, column + 1)):
+                if not (0 <= y < len(rows) and 0 <= x < columns):
+                    enclosed = False
+                    continue
+                neighbor = y * columns + x
+                if neighbor in pending:
+                    pending.remove(neighbor)
+                    visited.add(neighbor)
+                    pocket.append(neighbor)
+                elif neighbor not in visited and (rows[y][x] != "#" or neighbor in layered_cells):
+                    # Unknown ground and stacked surfaces may contain exits.
+                    enclosed = False
+        if enclosed:
+            yield from pocket
+
+
+def block_enclosed_building_cells(world, metadata, candidates, x_min, y_min, dx, dy,
+                                  ignored, buildings, support_cache, region):
+    rows = metadata["rows"]
+    columns = metadata["grid"]["columns"]
+    layered_cells = (metadata.get("surfaceLayers") or {}).get("cells", {})
+    blocked_rows = {}
+    blocked = 0
+    for index in enclosed_ground_cells(rows, candidates, layered_cells):
+        row, column = divmod(index, columns)
+        x_offset, y_offset = (column + 0.5) * dx, (row + 0.5) * dy
+        if region and not (region[0] <= x_offset / 100 < region[2] and region[1] <= y_offset / 100 < region[3]):
+            continue
+        x, y = x_min + x_offset, y_min + y_offset
+        support = find_support(world, x, y, support_cache, ignored)
+        if support is None:
+            continue
+        # A building roof distinguishes its enclosed interior from an open courtyard.
+        start, end = unreal.Vector(x, y, 250000), unreal.Vector(x, y, support[0] + 45)
+        hit = TRACE.line_trace_single_by_profile(world, start, end, PROFILE, True, ignored, DEBUG, False)
+        if hit is None or not (result := hit.to_tuple())[0] or result[10] not in buildings:
+            continue
+        if row not in blocked_rows:
+            blocked_rows[row] = list(rows[row])
+        blocked_rows[row][column] = "#"
+        blocked += 1
+    for row, line in blocked_rows.items():
+        rows[row] = "".join(line)
+    return blocked
+
+
 def refine_black_coast_buildings(world, metadata, bounds, region=None):
     if metadata["map"] != "Black Coast":
         return
@@ -419,7 +477,8 @@ def refine_black_coast_buildings(world, metadata, bounds, region=None):
     ignored = layer_zone_actors()
     support_cache = {}
     blocked = tightened = 0
-    for row, spans in layered_rows(columns, rows, dx, dy, regions).items():
+    candidates = layered_rows(columns, rows, dx, dy, regions)
+    for row, spans in candidates.items():
         y_offset = (row + 0.5) * dy
         if region and not region[1] <= y_offset / 100 < region[3]:
             continue
@@ -451,7 +510,10 @@ def refine_black_coast_buildings(world, metadata, bounds, region=None):
                     floor[4] = clearance
                     tightened += 1
         metadata["rows"][row] = "".join(line)
-    unreal.log(f"Squad collision: Black Coast detailed buildings marked {blocked} ground cells and refined {tightened} floors.")
+    enclosed = block_enclosed_building_cells(world, metadata, candidates, x_min, y_min, dx, dy,
+                                            ignored, buildings, support_cache, region)
+    unreal.log(f"Squad collision: Black Coast detailed buildings marked {blocked} ground cells, "
+               f"refined {tightened} floors and blocked {enclosed} enclosed cells.")
 
 
 def overhead_clearance(world, x, y, z, normal, dx, dy, ignored, rocks=None):
