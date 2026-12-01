@@ -45,9 +45,14 @@ BELAYA_BRIDGE_LANES = (
     ("rail bridge", 1516, 1578, 1270, -1, -30280, (1278.5, 1540.5)),
     ("wooden bridge", 1614, 1638, 873.825, -0.85, -30335, (871.5, 1628.5)),
 )
+BLACK_COAST_BRIDGE_BARRIERS = {
+    "SM_The_Green_Bridge_Supports", "SM_Bridge_Stone_Railing_01", "SM_Bridge_Stone_Railing_End",
+}
+BLACK_COAST_BRIDGE_RAMPS = {"SM_BL_Floor_4x1", "SM_BL_Floor_4x2"}
+BLACK_COAST_BRIDGE_MESHES = BLACK_COAST_BRIDGE_BARRIERS | {"SM_The_Green_Bridge", "SM_BL_Floor_4x1"}
 
 
-def is_support(component, actor, cache, *, tunnel_floors=False):
+def support_profile(component, actor, cache, *, tunnel_floors=False):
     if component not in cache:
         kind = component.get_class().get_name()
         label = actor.get_actor_label() if actor else ""
@@ -58,7 +63,16 @@ def is_support(component, actor, cache, *, tunnel_floors=False):
         name = f"{label} {mesh_name}"
         roadway = track_spline or mesh_name == "FootBridge" or bool(
             SURFACE_NAMES.search(name) or (tunnel_floors and TUNNEL_FLOOR_NAMES.search(name)))
-        cache[component] = (kind.startswith("Landscape"), roadway)
+        deck_z = None
+        ramp = False
+        if mesh_name in BLACK_COAST_BRIDGE_MESHES and actor and actor.get_path_name().startswith("/BlackCoast/"):
+            if mesh_name == "SM_The_Green_Bridge":
+                # The steel truss has upward faces above and below the deck at the mesh pivot.
+                deck_z = component.get_world_location().z
+            if mesh_name in BLACK_COAST_BRIDGE_BARRIERS:
+                roadway = False
+            ramp = mesh_name == "SM_BL_Floor_4x1" and label in BLACK_COAST_BRIDGE_RAMPS
+        cache[component] = (kind.startswith("Landscape"), roadway or ramp, deck_z, ramp)
     return cache[component]
 
 
@@ -114,15 +128,16 @@ def find_support(world, x, y, cache, ignored_actors=()):
         blocking, _, _, _, _, impact, _, normal, _, actor, component, *_ = hit.to_tuple()
         if not blocking or actor is None or component is None or actor in ignored:
             return None
-        landscape, roadway = is_support(component, actor, cache)
-        if landscape or (roadway and normal.z >= 0.7):
+        landscape, roadway, deck_z, _ = support_profile(component, actor, cache)
+        on_deck = deck_z is None or abs(impact.z - deck_z) <= 30
+        if landscape or (roadway and on_deck and normal.z >= 0.7):
             # Keep overhead meshes on the same actor visible to the clearance probe.
             return impact.z, normal, actor if landscape and not below_spline else None
-        if isinstance(component, unreal.SplineMeshComponent) and isinstance(actor, unreal.LandscapeProxy):
-            # Resume below the hit so that the trace can still see ground owned by this actor.
+        if deck_z is not None or (isinstance(component, unreal.SplineMeshComponent) and isinstance(actor, unreal.LandscapeProxy)):
+            # Resume below the hit to reach the deck or ground owned by this actor.
             step = 25 if impact.z >= start.z - 1 else 1
             start = unreal.Vector(x, y, min(start.z, impact.z) - step)
-            below_spline = True
+            below_spline = below_spline or deck_z is None
         else:
             ignored.append(actor)
     return None
@@ -314,11 +329,15 @@ def stacked_supports(world, x, y, cache, ignored):
         blocking, _, _, _, _, impact, _, normal, material, actor, component, _, _, _, _, face, *_ = hit.to_tuple()
         if not blocking or actor is None or component is None:
             break
-        landscape, roadway = is_support(component, actor, cache, tunnel_floors=True)
-        if (landscape or roadway) and normal.z >= 0.7:
+        landscape, roadway, deck_z, ramp = support_profile(component, actor, cache, tunnel_floors=True)
+        on_deck = deck_z is None or abs(impact.z - deck_z) <= 30
+        if (landscape or roadway) and on_deck and normal.z >= 0.7:
             # Adjacent triangles and overlapping road meshes can describe the same floor.
             if not supports or supports[-1][0].z - impact.z >= 110:
                 supports.append((impact, normal, component, material, face))
+            if ramp:
+                # The ramp replaces the riverbed as the floor at the bridge exit.
+                break
         step = 25 if impact.z >= start.z - 1 else 1
         start = unreal.Vector(x, y, min(start.z, impact.z) - step)
     return supports
@@ -412,7 +431,8 @@ def verify_belaya_bridge_deck(world, grid, x_min, y_min, region, ignored, lane):
                 continue
             support = hit(point(column + 0.5, row + 0.5, z + 45), point(column + 0.5, row + 0.5, z - 46),
                           unreal.Vector(95, 105, 1))
-            if support is not None and support[10] is not None and any(is_support(support[10], support[9], support_cache)):
+            if (support is not None and support[10] is not None
+                    and any(support_profile(support[10], support[9], support_cache)[:2])):
                 cells.add(row * grid["columns"] + column)
     if not cells:
         return {}
@@ -474,7 +494,7 @@ def export_layers(world, metadata, bounds, region, names, rocks=None, river=(), 
                 center, extent, _ = TRACE.get_component_bounds(component)
                 water.append((component, center, extent, is_river))
             elif not region:
-                landscape, roadway = is_support(component, actor, support_cache, tunnel_floors=True)
+                landscape, roadway, _, _ = support_profile(component, actor, support_cache, tunnel_floors=True)
                 if not landscape and roadway:
                     center, extent, _ = TRACE.get_component_bounds(component)
                     # Include cells adjacent to the mesh for clearance at the edges of a crossing.
@@ -519,7 +539,7 @@ def export_layers(world, metadata, bounds, region, names, rocks=None, river=(), 
             elif len(floors) == 1 and clearances[0] is None:
                 # The base scan cannot replace an exposed tunnel floor at the portal.
                 component = floors[0][2]
-                if any(is_support(component, component.get_owner(), base_support_cache)):
+                if any(support_profile(component, component.get_owner(), base_support_cache)[:2]):
                     continue
             water_height = -math.inf
             for component, center, extent, is_river in water:

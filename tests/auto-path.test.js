@@ -464,6 +464,41 @@ test("the Al Basrah ford limits the CTM131 to first gear over a non-Water terrai
   assert.equal(Terrain.drivingConditions(crossing.pieces, false, profile)[0].speedLimitKmh, 14);
 });
 
+test("Black Coast keeps bridge structures solid and routes over the ramp under the southern bridge", async (t) => {
+  const name = "Black Coast";
+  const collision = await loadMapCollision(t, name);
+  const terrain = await Terrain.load({ name });
+  const { columns, rows, columnSpacingMeters, rowSpacingMeters } = collision.grid;
+  const width = columns * columnSpacingMeters;
+  const height = rows * rowSpacingMeters;
+  const center = (column, row, layer) => ({ x: (column + 0.5) / columns, y: (row + 0.5) / rows, layer });
+  const options = { collision, speedKmh: 55, vehicleWidth: 2.62, vehicleHeight: 2.2 };
+  const graph = LayeredTerrain.create(terrain, collision, width, height, options);
+
+  for (const [column, row, maxDeckHeight] of [[2383, 1325, 200], [2180, 1941, 85]]) {
+    const floors = graph.levels(center(column, row));
+    assert.ok(floors.length >= 2);
+    assert.ok(floors.at(-1).elevation < maxDeckHeight);
+  }
+  assert.equal(graph.status(graph.at(center(2386, 1328))), "blocked");
+  assert.equal(graph.status(graph.at(center(2186, 1940, 0))), "blocked");
+
+  const start = center(2190, 1912, 0);
+  const end = center(2210, 1932, 0);
+  const route = AutoPath.find(start, end, terrain, width, height, options);
+  assert.ok(route);
+  const points = [start, ...route.via, end];
+  let rampMeters = 0;
+  for (let i = 1; i < points.length; i++) {
+    const [from, to] = [points[i - 1], points[i]];
+    const meters = Math.hypot((to.x - from.x) * width, (to.y - from.y) * height);
+    assert.equal(graph.segment(from, to, (floor, part) => {
+      if (floor.surface?.source === "geometry" && floor.elevation < 4) rampMeters += meters * part;
+    }), "clear");
+  }
+  assert.ok(rampMeters > 4);
+});
+
 test("Black Coast water data blocks cells the vehicle collision scan marked clear", async (t) => {
   const name = "Black Coast";
   const collision = await loadMapCollision(t, name);
