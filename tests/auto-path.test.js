@@ -433,6 +433,8 @@ test("Black Coast ignores both staging barriers and detects overlapping physical
   for (const [column, row, blocked] of [
     [3326, 702, false], [3339, 702, true],
     [2590, 2950, false], [2592, 2949, true], [2603, 2948, true],
+    [1846, 2761, true], // Concrete shed with low headroom.
+    [2002, 2596, false], // Open space under the Torpedo Factory roof.
   ]) {
     const point = { x: (column + 0.5) / 4600, y: (row + 0.5) / 4600 };
     assert.equal(Collision.overlayLabelAt(point.x, point.y, collision), blocked ? "Solid obstacle" : "Clear ground", `${column}, ${row}`);

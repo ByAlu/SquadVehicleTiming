@@ -27,6 +27,7 @@ SURFACE_NAMES = re.compile(
     r"\d*(?:v\d+)?(?:[^a-z]|$)", re.I)
 TUNNEL_FLOOR_NAMES = re.compile(r"tunnel.*(?:floor|ground)|(?:floor|ground).*tunnel", re.I)
 ROCK_MESH_NAMES = re.compile(r"rock(?!et)|boulder|cliff|sandstone", re.I)
+BUILDING_MESH_NAMES = re.compile(r"apartment|barn|barracks|building|bunker|factory|garage|hangar|house|office|shed|wall|warehouse", re.I)
 DEEP_WATER_CM = 150
 WADING_WATER_CM = 10
 # Tallil's water crossings are shallow enough for ground vehicles.
@@ -363,6 +364,96 @@ def layered_rows(columns, rows, dx, dy, regions):
     return intervals
 
 
+def black_coast_building_regions(x_min, y_min):
+    buildings, regions = set(), []
+    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
+    for actor in actors:
+        if actor.get_class().get_name() == "InstancedFoliageActor":
+            continue
+        for component in actor.get_components_by_class(unreal.StaticMeshComponent):
+            mesh = component.get_editor_property("static_mesh")
+            if (not mesh or not BUILDING_MESH_NAMES.search(mesh.get_name()) or not component.is_collision_enabled()
+                    or component.get_collision_response_to_channel(unreal.CollisionChannel.ECC_VEHICLE)
+                    != unreal.CollisionResponseType.ECR_BLOCK):
+                continue
+            buildings.add(component)
+            if isinstance(component, unreal.InstancedStaticMeshComponent):
+                box = mesh.get_bounding_box()
+                radius = math.hypot(*(max(abs(getattr(box.min, axis)), abs(getattr(box.max, axis))) for axis in "xyz"))
+                for index in range(component.get_instance_count()):
+                    transform = component.get_instance_transform(index, True)
+                    if transform is None:
+                        continue
+                    p, scale = transform.translation, transform.scale3d
+                    extent = radius * max(abs(scale.x), abs(scale.y), abs(scale.z)) + 100
+                    regions.append((p.x - extent - x_min, p.y - extent - y_min,
+                                    p.x + extent - x_min, p.y + extent - y_min))
+            else:
+                center, extent, _ = TRACE.get_component_bounds(component)
+                regions.append((center.x - extent.x - x_min - 100, center.y - extent.y - y_min - 100,
+                                center.x + extent.x - x_min + 100, center.y + extent.y - y_min + 100))
+    return buildings, regions
+
+
+def detailed_building_clearance(world, x, y, z, right, down, dx, dy, ignored, buildings):
+    rise = (abs(right) * dx + abs(down) * dy) / 2
+    start = unreal.Vector(x, y, z + 145 + rise)
+    hit = TRACE.box_trace_single_by_profile(world, start, unreal.Vector(x, y, start.z - 1),
+                                           unreal.Vector(dx / 2, dy / 2, 100), unreal.Rotator(),
+                                           PROFILE, True, ignored, DEBUG, False)
+    if hit is None or not (result := hit.to_tuple())[0] or result[10] not in buildings:
+        return None
+    # Keep the measured height when the box reaches the underside of a roof.
+    return max(0, math.floor(result[5].z - z)) if result[7].z < -0.5 else 0
+
+
+def refine_black_coast_buildings(world, metadata, bounds, region=None):
+    if metadata["map"] != "Black Coast":
+        return
+    grid = metadata["grid"]
+    columns, rows = grid["columns"], grid["rows"]
+    dx, dy = grid["columnSpacingMeters"] * 100, grid["rowSpacingMeters"] * 100
+    x_min, y_min = min(bounds.min.x, bounds.max.x), min(bounds.min.y, bounds.max.y)
+    buildings, regions = black_coast_building_regions(x_min, y_min)
+    cells = (metadata.get("surfaceLayers") or {}).get("cells", {})
+    ignored = layer_zone_actors()
+    support_cache = {}
+    blocked = tightened = 0
+    for row, spans in layered_rows(columns, rows, dx, dy, regions).items():
+        y_offset = (row + 0.5) * dy
+        if region and not region[1] <= y_offset / 100 < region[3]:
+            continue
+        line = list(metadata["rows"][row])
+        for column in (column for left, right in spans for column in range(left, right)):
+            x_offset = (column + 0.5) * dx
+            if region and not region[0] <= x_offset / 100 < region[2]:
+                continue
+            x, y = x_min + x_offset, y_min + y_offset
+            index = row * columns + column
+            floors = cells.get(index)
+            if floors is None and line[column] == ".":
+                support = find_support(world, x, y, support_cache, ignored)
+                if support is None:
+                    continue
+                z, normal, landscape = support
+                normal_z = max(normal.z, 0.7)
+                clearance = detailed_building_clearance(world, x, y, z, normal.x / normal_z, normal.y / normal_z,
+                                                        dx, dy, ignored + ([landscape] if landscape else []), buildings)
+                if clearance is not None and clearance < 245:
+                    line[column] = "#"
+                    blocked += 1
+            for floor in floors or ():
+                if floor[4] == 0:
+                    continue
+                clearance = detailed_building_clearance(world, x, y, floor[0] * 10, floor[1] / 1000, floor[2] / 1000,
+                                                        dx, dy, ignored, buildings)
+                if clearance is not None and (floor[4] is None or clearance < floor[4]):
+                    floor[4] = clearance
+                    tightened += 1
+        metadata["rows"][row] = "".join(line)
+    unreal.log(f"Squad collision: Black Coast detailed buildings marked {blocked} ground cells and refined {tightened} floors.")
+
+
 def overhead_clearance(world, x, y, z, normal, dx, dy, ignored, rocks=None):
     rise = (abs(normal.x) * dx + abs(normal.y) * dy) / (2 * normal.z)
     if rocks and overlaps_rock(world, x, y, z, rise, dx, dy, ignored, rocks):
@@ -611,10 +702,10 @@ def export_map(entry, spacing, collider_objects=False, water=False, layers=False
         return
     river = river_splines(entry["name"])
     with ignore_river_obstacles(river):
-        export_solid_collision(entry, world, bounds, columns, row_count, dx, dy, layers, layer_bounds, river)
+        export_solid_collision(entry, world, world_path, bounds, columns, row_count, dx, dy, layers, layer_bounds, river)
 
 
-def export_solid_collision(entry, world, bounds, columns, row_count, dx, dy, layers, layer_bounds, river):
+def export_solid_collision(entry, world, world_path, bounds, columns, row_count, dx, dy, layers, layer_bounds, river):
     x_min, y_min = min(bounds.min.x, bounds.max.x), min(bounds.min.y, bounds.max.y)
     output = ROOT / "maps" / entry["name"] / "collision.js"
     rocks = vehicle_rock_components() if entry["name"] == "Anvil" else None
@@ -639,6 +730,7 @@ def export_solid_collision(entry, world, bounds, columns, row_count, dx, dy, lay
         if layers:
             metadata["surfaceLayers"] = layer_data
             apply_bridge_decks_to_grid(metadata, bridge_decks)
+            refine_black_coast_buildings(world, metadata, bounds, layer_bounds)
             write_collision(output, metadata)
             return
     else:
@@ -650,7 +742,6 @@ def export_solid_collision(entry, world, bounds, columns, row_count, dx, dy, lay
                 "grid": grid, **samples}
     apply_bridge_decks_to_grid(metadata, bridge_decks)
     rows = samples["rows"]
-    blocked = sum(row.count("#") for row in rows)
     unknown = sum(row.count("?") for row in rows)
     if unknown == columns * row_count:
         raise RuntimeError(f"No support surfaces were found in {world_path}.")
@@ -658,6 +749,8 @@ def export_solid_collision(entry, world, bounds, columns, row_count, dx, dy, lay
         metadata["detail"] = export_detail(world, metadata, x_min, y_min, dx, dy, cache, ignored_actors)
     if layer_data:
         metadata["surfaceLayers"] = layer_data
+    refine_black_coast_buildings(world, metadata, bounds)
+    blocked = sum(row.count("#") for row in rows)
     write_collision(output, metadata)
     unreal.log(f"Squad collision: wrote {output} ({blocked} blocked, {unknown} unknown of {columns * row_count}).")
 
