@@ -22,6 +22,7 @@ MISSING_GRADE = -2147483648
 EMPTY_CELL = (-32768, MISSING_GRADE, MISSING_GRADE, 0)
 STREAMED_LANDSCAPE_PAINT_MAPS = {
     "Belaya Pass", "Fallujah", "Fool's Road", "Goose Bay", "Gorodok", "Harju", "Kamdesh Highlands",
+    "Kohat Toi",
 }
 PAINTED_LANDSCAPE_MAPS = {"Al Basrah"} | STREAMED_LANDSCAPE_PAINT_MAPS
 
