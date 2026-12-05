@@ -20,7 +20,8 @@ PAINT = runpy.run_path(str(Path(__file__).with_name("landscape-materials.py")))
 CELL = Struct("<hiiH")
 MISSING_GRADE = -2147483648
 EMPTY_CELL = (-32768, MISSING_GRADE, MISSING_GRADE, 0)
-PAINTED_LANDSCAPE_MAPS = {"Al Basrah", "Belaya Pass"}
+STREAMED_LANDSCAPE_PAINT_MAPS = {"Belaya Pass", "Fallujah"}
+PAINTED_LANDSCAPE_MAPS = {"Al Basrah"} | STREAMED_LANDSCAPE_PAINT_MAPS
 
 
 def surface_names(project):
@@ -182,8 +183,8 @@ def read_landscape_materials(path, grid, materials, indices, samples, world_tran
 
 
 def sample_landscape_materials(name, component, grid, paint_grids):
-    # Belaya stores its paint textures on streaming proxies.
-    landscape = None if name == "Belaya Pass" else component.get_owner().get_landscape_actor()
+    # These maps store their paint textures on streaming proxies.
+    landscape = None if name in STREAMED_LANDSCAPE_PAINT_MAPS else component.get_owner().get_landscape_actor()
     if landscape in paint_grids:
         return paint_grids[landscape]
     landscapes = [landscape]
