@@ -135,7 +135,7 @@ const Collision = (() => {
 
     const baseGround = { grid: base, heights: elevations(data) };
     const detailBounds = { left, top, right: left + columns, bottom: top + patch.rows };
-    const refined = { ...data, grid, baseGround, detailBounds, rows: expandRows(data.rows, rows) };
+    const refined = { ...data, source: data, grid, baseGround, detailBounds, rows: expandRows(data.rows, rows) };
     const detailHeights = elevations({ grid: patch, elevationDmInt16Le: data.detail.elevationDmInt16Le });
     elevationsByGrid.set(refined, expandSamples(baseGround.heights, detailHeights));
     const water = decodeWater(patch, [columns, patch.rows, ...waterSpans]);

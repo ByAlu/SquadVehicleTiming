@@ -114,6 +114,17 @@ To export the placed colliders directly, run the same command with `-ColliderObj
 
 This writes `maps/<map>/colliders.ndjson.gz`, with one record per loaded collision-enabled component and mesh records for shapes exposed by Unreal. The component records include world bounds, collision profile, vehicle response, and transforms for placed instances. Mesh records identify whether the extracted shape is simple or complex collision. Mesh-local geometry uses the associated transform. World geometry already includes that transform. Landscape heightfields and other components without an exported mesh have an explicit geometry status. This archive is for inspecting the SDK data. The planner uses `collision.js` for route checks.
 
+## Debug collision editor
+
+Run `node tools/build-debug.js` and open the generated `debug.html`. The release entry point is `index.html`.
+
+1. Choose a map and click **Edit collision** to show its collision overlay.
+2. Choose **Add blocker** or **Remove blocker**, then click a cell or drag a rectangle. With the map focused, use the arrow keys and press Enter or Space to edit the cell under the keyboard cursor. Use **Map surface** to target the upper or lower floor where stacked samples exist.
+3. Check the updated overlay and route estimates. Click **Undo collision edit** to reverse the last operation. Run **Auto-route link** again to search for a new path using the edits.
+4. Click **Download collision.js** before switching maps or closing the page. To keep the edits, replace `maps/<map>/collision.js` with the downloaded file.
+
+Edits apply to sampled obstacles and clearance. The editor preserves the water data and leaves unsampled cells alone.
+
 ## How the estimate works
 
 The displayed distance is horizontal map distance. The displayed average speed divides that distance by the estimated time.
